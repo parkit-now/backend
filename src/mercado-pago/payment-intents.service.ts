@@ -569,6 +569,31 @@ export class PaymentIntentsService {
   }
 
   /**
+   * El cobro que está esperando a que alguien escanee, si lo hay.
+   *
+   * Hay a lo sumo uno por playa: `payment_intents_tenant_live_idx` es único
+   * sobre `tenant_id` para los estados abiertos. Mientras viva, el cartel del
+   * mostrador está comprometido con ESE importe y ningún otro auto puede
+   * cobrarse por QR.
+   *
+   * Barre lo vencido antes de mirar, por la misma razón que `create`: un
+   * intento podrido que nadie tocó sigue figurando como abierto y haría
+   * creer que la caja está tomada cuando ya se liberó sola. La expiración
+   * perezosa de `getById` no alcanza acá, porque justamente se consulta
+   * cuando el modal está cerrado y nadie está poleando ese intento.
+   */
+  async listOpen(tenantId: string): Promise<PaymentIntentDto[]> {
+    await this.expireStaleIntents(tenantId);
+
+    const intents = await this.prisma.paymentIntent.findMany({
+      where: { tenantId, status: { in: [...OPEN_STATUSES] } },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return intents.map(toPaymentIntentDto);
+  }
+
+  /**
    * Marca como `expired` todo lo que ya venció en esta playa.
    *
    * ⚠️ Barre por `tenantId` y NO por `entryId`, y la diferencia es lo que hace
