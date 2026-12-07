@@ -85,6 +85,14 @@ type CorrectionEconomicImpact = {
   chargedAfter: number | null;
   chargedDelta: number | null;
   deltaVsSuggestedAfter: number | null;
+  /**
+   * Sólo con la estadía abierta: lo que se debía cobrar suponiendo que el auto
+   * salía en el momento de la corrección. Sin esto, mover el ingreso más tarde
+   * en un auto que sigue adentro no tiene impacto en plata.
+   */
+  projectedSuggestedBefore?: number | null;
+  projectedSuggestedAfter?: number | null;
+  projectedSuggestedDelta?: number | null;
 };
 
 const MONEY_EPSILON = 0.005;
@@ -92,18 +100,6 @@ const UNDERCHARGE_RATIO = 0.95;
 const NON_AUDITED_CORRECTION_FIELDS = new Set<keyof EntryAuditSnapshot>([
   'color',
   'notes',
-]);
-const SENSITIVE_CORRECTION_FIELDS = new Set<keyof EntryAuditSnapshot>([
-  'enteredAt',
-  'leftAt',
-  'amountPaid',
-  'payments',
-  'rateId',
-  'rateSnapshotName',
-  'rateSnapshotHourPriceArs',
-  'rateSnapshotStayPriceArs',
-  'rateSnapshotFractionPriceArs',
-  'rateSnapshotMediaEstadiaPriceArs',
 ]);
 
 function toDto(entry: PrismaEntry): EntryDto {
@@ -465,10 +461,16 @@ function hasPaymentAmountChange(
   return Math.abs(beforeTotal - afterTotal) > MONEY_EPSILON;
 }
 
-function snapshotSuggestedAmount(snapshot: EntryAuditSnapshot): number | null {
-  if (!snapshot.enteredAt || !snapshot.leftAt) return null;
+function snapshotSuggestedAmount(
+  snapshot: EntryAuditSnapshot,
+  leftAtFallback?: Date,
+): number | null {
+  if (!snapshot.enteredAt) return null;
+  if (!snapshot.leftAt && !leftAtFallback) return null;
   const enteredAt = new Date(snapshot.enteredAt);
-  const leftAt = new Date(snapshot.leftAt);
+  const leftAt = snapshot.leftAt
+    ? new Date(snapshot.leftAt)
+    : (leftAtFallback as Date);
   if (
     Number.isNaN(enteredAt.getTime()) ||
     Number.isNaN(leftAt.getTime()) ||
@@ -504,12 +506,13 @@ function delta(left: number | null, right: number | null): number | null {
 function correctionEconomicImpact(
   before: EntryAuditSnapshot,
   after: EntryAuditSnapshot,
+  correctedAt: Date,
 ): CorrectionEconomicImpact {
   const suggestedBefore = snapshotSuggestedAmount(before);
   const suggestedAfter = snapshotSuggestedAmount(after);
   const chargedBefore = snapshotChargedAmount(before);
   const chargedAfter = snapshotChargedAmount(after);
-  return {
+  const impact: CorrectionEconomicImpact = {
     suggestedBefore,
     suggestedAfter,
     suggestedDelta: delta(suggestedAfter, suggestedBefore),
@@ -518,6 +521,51 @@ function correctionEconomicImpact(
     chargedDelta: delta(chargedAfter, chargedBefore),
     deltaVsSuggestedAfter: delta(suggestedAfter, chargedAfter),
   };
+  if (!before.leftAt || !after.leftAt) {
+    const projectedBefore = snapshotSuggestedAmount(before, correctedAt);
+    const projectedAfter = snapshotSuggestedAmount(after, correctedAt);
+    impact.projectedSuggestedBefore = projectedBefore;
+    impact.projectedSuggestedAfter = projectedAfter;
+    impact.projectedSuggestedDelta = delta(projectedAfter, projectedBefore);
+  }
+  return impact;
+}
+
+/**
+ * Si la corrección puede hacerle perder plata al dueño: baja lo cobrado, o baja
+ * lo que se debía cobrar (proyectado si la estadía sigue abierta) sin que lo
+ * cobrado lo cubra. Es lo que decide la severidad del evento: cambiar el medio
+ * de pago, la patente o mover el ingreso ANTES no es una advertencia.
+ *
+ * Mismo criterio que la pantalla de Auditoría del dueño
+ * (`front-web/.../auditoria/correctionRisk.ts`).
+ */
+function correctionCanCauseLoss(impact: CorrectionEconomicImpact): boolean {
+  if (impact.chargedDelta !== null && impact.chargedDelta < -MONEY_EPSILON) {
+    return true;
+  }
+  const suggestedDelta =
+    impact.suggestedDelta ?? impact.projectedSuggestedDelta;
+  const suggestedBefore =
+    impact.suggestedBefore ?? impact.projectedSuggestedBefore ?? null;
+  if (
+    suggestedDelta === null ||
+    suggestedDelta === undefined ||
+    suggestedDelta >= -MONEY_EPSILON
+  ) {
+    return false;
+  }
+  // Estadía cerrada que sigue cobrando lo que se debía antes de corregir: el
+  // sugerido bajó, pero no se perdió nada.
+  if (
+    impact.suggestedAfter !== null &&
+    impact.chargedAfter !== null &&
+    suggestedBefore !== null &&
+    impact.chargedAfter >= suggestedBefore - MONEY_EPSILON
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function actorRole(membership?: UserMembership | null): string {
@@ -1628,10 +1676,12 @@ export class EntriesService {
       const auditableChangedFields = changedFields.filter(
         (field) => !NON_AUDITED_CORRECTION_FIELDS.has(field),
       );
+      const economicImpact = correctionEconomicImpact(
+        before,
+        afterSnapshot,
+        new Date(),
+      );
       if (auditableChangedFields.length > 0 || invoiceReminderChanged) {
-        const sensitive = auditableChangedFields.some((field) =>
-          SENSITIVE_CORRECTION_FIELDS.has(field),
-        );
         await tx.auditLog.create({
           data: {
             action: AuditActions.ENTRY_CORRECTED,
@@ -1639,7 +1689,7 @@ export class EntriesService {
             entityId: entryId,
             actorUserId: user.id,
             tenantId,
-            severity: sensitive ? 'warn' : 'info',
+            severity: correctionCanCauseLoss(economicImpact) ? 'warn' : 'info',
             metadata: {
               origin: 'history',
               before,
@@ -1656,7 +1706,7 @@ export class EntriesService {
                     },
                   }
                 : {}),
-              economicImpact: correctionEconomicImpact(before, afterSnapshot),
+              economicImpact,
               reason: data.reason?.trim() || null,
               actorRole: role,
               cashSessionId: current.cashSessionId,
@@ -1666,7 +1716,21 @@ export class EntriesService {
         });
       }
 
-      if (!isActive && after.amountPaid !== null && after.leftAt !== null) {
+      // Sólo si la corrección cambió lo cobrado. Si no, el cobro bajo ya lo
+      // registró la salida, y volver a emitirlo en cada corrección (por
+      // ejemplo, un cambio de medio de pago) duplicaba la alerta.
+      // Un cobro que aparece recién en esta corrección (antes no había) también
+      // cuenta como cambio.
+      const chargedChanged =
+        economicImpact.chargedDelta === null
+          ? economicImpact.chargedAfter !== economicImpact.chargedBefore
+          : Math.abs(economicImpact.chargedDelta) > MONEY_EPSILON;
+      if (
+        chargedChanged &&
+        !isActive &&
+        after.amountPaid !== null &&
+        after.leftAt !== null
+      ) {
         const suggestedAmount = calcSuggestedAmount({
           enteredAt: after.enteredAt,
           leftAt: after.leftAt,
