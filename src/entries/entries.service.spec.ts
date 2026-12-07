@@ -925,6 +925,163 @@ describe('EntriesService', () => {
       });
     });
 
+    describe('severidad: advertencia sólo si la corrección puede generar pérdida', () => {
+      type AuditCall = {
+        data: {
+          action: string;
+          severity: string;
+          metadata: {
+            economicImpact: Record<string, number | null | undefined>;
+          };
+        };
+      };
+      const auditCalls = (tx: ReturnType<typeof makeService>['tx']) =>
+        tx.auditLog.create.mock.calls.map((call) => call[0] as AuditCall);
+
+      it('cambiar la patente es informativo', async () => {
+        const { service: subject, tx } = makeService(makeEntry());
+        await subject.correctEntry(
+          ENTRY,
+          2,
+          { plate: 'xyz999' },
+          USER as never,
+          { role: 'owner' } as never,
+        );
+        expect(auditCalls(tx)[0].data.severity).toBe('info');
+      });
+
+      it('cambiar sólo el medio de pago con el mismo total es informativo', async () => {
+        const { service: subject, tx } = makeService(makeEntry());
+        tx.entry.findUniqueOrThrow.mockResolvedValueOnce({
+          ...makeEntry(),
+          version: 3,
+          paymentTransactions: [
+            {
+              id: '88888888-8888-7888-8888-888888888888',
+              paymentMethodId: '99999999-9999-7999-8999-999999999999',
+              paymentMethodName: 'Transferencia',
+              amount: 2000,
+              deletedAt: null,
+            },
+          ],
+        });
+        await subject.correctEntry(
+          ENTRY,
+          2,
+          { plate: 'abc123' },
+          USER as never,
+          { role: 'owner' } as never,
+        );
+        const calls = auditCalls(tx);
+        expect(calls[0].data.severity).toBe('info');
+        // El cobro bajo de la salida no se vuelve a emitir: no cambió lo cobrado.
+        expect(calls).toHaveLength(1);
+      });
+
+      it('bajar lo cobrado es advertencia y vuelve a medir el cobro bajo', async () => {
+        const { service: subject, tx } = makeService(makeEntry());
+        tx.entry.findUniqueOrThrow.mockResolvedValueOnce({
+          ...makeEntry(),
+          version: 3,
+          amountPaid: 500,
+          paymentTransactions: [
+            {
+              id: '66666666-6666-7666-8666-666666666666',
+              paymentMethodId: '77777777-7777-7777-8777-777777777777',
+              paymentMethodName: 'Efectivo',
+              amount: 500,
+              deletedAt: null,
+            },
+          ],
+        });
+        await subject.correctEntry(
+          ENTRY,
+          2,
+          { plate: 'abc123' },
+          USER as never,
+          { role: 'owner' } as never,
+        );
+        const calls = auditCalls(tx);
+        expect(calls[0].data.severity).toBe('warn');
+        expect(calls[1].data.action).toBe(AuditActions.ENTRY_UNDERCHARGED);
+      });
+
+      it('alargar la estadía sin cambiar lo cobrado no repite el cobro bajo', async () => {
+        const { service: subject, tx } = makeService(makeEntry());
+        tx.entry.findUniqueOrThrow.mockResolvedValueOnce({
+          ...makeEntry(),
+          leftAt: new Date('2026-09-08T13:00:00.000Z'),
+          version: 3,
+        });
+        await subject.correctEntry(
+          ENTRY,
+          2,
+          { leftAt: '2026-09-08T13:00:00.000Z' },
+          USER as never,
+          { role: 'owner' } as never,
+        );
+        const calls = auditCalls(tx);
+        expect(calls).toHaveLength(1);
+        expect(calls[0].data.severity).toBe('info');
+      });
+
+      describe('estadía abierta: impacto proyectado al momento de corregir', () => {
+        const hoursAgo = (hours: number) =>
+          new Date(Date.now() - hours * 3_600_000);
+        const openEntry = (enteredAt: Date) =>
+          makeEntry({
+            enteredAt,
+            leftAt: null,
+            amountPaid: null,
+            paymentTransactions: [],
+          });
+
+        it('mover el ingreso más tarde es advertencia y guarda la proyección', async () => {
+          const current = openEntry(hoursAgo(3));
+          const { service: subject, tx } = makeService(current);
+          tx.entry.findUniqueOrThrow.mockResolvedValueOnce({
+            ...current,
+            enteredAt: hoursAgo(1),
+            version: 3,
+          });
+          await subject.correctEntry(
+            ENTRY,
+            2,
+            { enteredAt: hoursAgo(1).toISOString() },
+            USER as never,
+            { role: 'owner' } as never,
+          );
+          const [call] = auditCalls(tx);
+          expect(call.data.severity).toBe('warn');
+          expect(call.data.metadata.economicImpact).toMatchObject({
+            suggestedBefore: null,
+            suggestedAfter: null,
+            projectedSuggestedBefore: 3000,
+            projectedSuggestedAfter: 1000,
+            projectedSuggestedDelta: -2000,
+          });
+        });
+
+        it('mover el ingreso más temprano es informativo', async () => {
+          const current = openEntry(hoursAgo(3));
+          const { service: subject, tx } = makeService(current);
+          tx.entry.findUniqueOrThrow.mockResolvedValueOnce({
+            ...current,
+            enteredAt: hoursAgo(4),
+            version: 3,
+          });
+          await subject.correctEntry(
+            ENTRY,
+            2,
+            { enteredAt: hoursAgo(4).toISOString() },
+            USER as never,
+            { role: 'owner' } as never,
+          );
+          expect(auditCalls(tx)[0].data.severity).toBe('info');
+        });
+      });
+    });
+
     it('exige razon si un operador cambia horarios o montos', async () => {
       const { service: subject } = makeService(makeEntry());
 
