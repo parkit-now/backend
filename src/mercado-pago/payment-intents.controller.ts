@@ -6,6 +6,7 @@ import {
   HttpStatus,
   Param,
   Post,
+  Query,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
@@ -37,6 +38,7 @@ import {
   CreatePaymentIntentDto,
   PaymentIntentDto,
 } from './dto/payment-intent.dto';
+import { PaymentIntentsQueryDto } from './dto/payment-intents-query.dto';
 import { PaymentIntentsService } from './payment-intents.service';
 
 /**
@@ -141,13 +143,18 @@ export class PaymentIntentsController {
       'The orphan payments: charges Mercado Pago already credited that have not become a payment transaction yet, newest first.',
       '',
       'They exist because paying and closing the stay are two different moments — the customer pays from the car, the operator closes when done. Money sitting here is real money that will not show up in the till count until somebody applies it.',
+      '',
+      'With `filter=open` it returns instead the charge still waiting to be scanned, if any. There is at most one per entity, and while it lives it holds the printed QR sign hostage: no other car can be charged that way. The till needs to see it from outside the charge modal to be able to cancel it.',
     ].join('\n'),
   })
   @ApiOkResponse({ type: [PaymentIntentDto] })
-  listUnconsumed(
+  list(
     @Param('tenantId') tenantId: string,
+    @Query() query: PaymentIntentsQueryDto,
   ): Promise<PaymentIntentDto[]> {
-    return this.intents.listUnconsumed(tenantId);
+    return query.filter === 'open'
+      ? this.intents.listOpen(tenantId)
+      : this.intents.listUnconsumed(tenantId);
   }
 
   @Get(':paymentIntentId')
