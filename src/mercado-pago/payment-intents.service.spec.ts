@@ -318,6 +318,47 @@ describe('PaymentIntentsService', () => {
     });
   });
 
+  describe('listOpen', () => {
+    it('barre lo vencido antes de mirar, y sólo trae los abiertos del tenant', async () => {
+      // El barrido es la parte que importa: esto se consulta justamente
+      // cuando el modal de cobro está CERRADO, así que la expiración perezosa
+      // de `getById` no corrió. Sin barrer, un intento podrido haría creer
+      // que el cartel del mostrador sigue tomado.
+      const open = makeIntent({
+        status: PaymentIntentStatus.pending,
+        mpOrderId: 'MP-ORDER-1',
+      });
+      prisma.paymentIntent.findMany.mockResolvedValueOnce([open]);
+
+      const result = await service.listOpen(TENANT);
+
+      const sweep = prisma.paymentIntent.updateMany.mock.calls[0][0] as {
+        where: { tenantId: string; expiresAt: { lt: Date } };
+        data: { status: PaymentIntentStatus };
+      };
+      expect(sweep.where.tenantId).toBe(TENANT);
+      expect(sweep.where.expiresAt.lt).toBeInstanceOf(Date);
+      expect(sweep.data.status).toBe(PaymentIntentStatus.expired);
+      expect(prisma.paymentIntent.findMany).toHaveBeenCalledWith({
+        where: {
+          tenantId: TENANT,
+          status: {
+            in: [PaymentIntentStatus.created, PaymentIntentStatus.pending],
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(result).toHaveLength(1);
+      expect(result[0].id).toBe(open.id);
+    });
+
+    it('sin cobros esperando devuelve vacío', async () => {
+      prisma.paymentIntent.findMany.mockResolvedValueOnce([]);
+
+      expect(await service.listOpen(TENANT)).toEqual([]);
+    });
+  });
+
   describe('getById', () => {
     it('vencido y pending: lo pasa a expired (expiración perezosa)', async () => {
       const stale = makeIntent({
