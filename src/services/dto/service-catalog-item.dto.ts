@@ -1,5 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { ServiceCode } from '@prisma/client';
+import { ReservationCategoryRateDto } from './reservation-category-rate.dto';
 import { RESERVABLE_VEHICLE_CATEGORY_API_PROPERTY } from '../../vehicle-categories/dto/vehicle-category.dto';
 import { RESERVATION_HOURS_MODES } from '../reservation-readiness';
 
@@ -31,6 +32,11 @@ export class ReservationReadinessDto {
  * its configuration (null for other codes or when not configured).
  */
 export class ServiceCatalogItemDto {
+  @ApiProperty({ type: Number })
+  version: number;
+
+  @ApiProperty({ type: [ReservationCategoryRateDto] })
+  reservationCategoryRates: ReservationCategoryRateDto[];
   @ApiProperty({ enum: ServiceCode })
   code: ServiceCode;
 

@@ -3,6 +3,7 @@ import {Prisma} from '@prisma/client'
 import {ApiProperty} from '@nestjs/swagger'
 import {EntryEntity} from './entry.entity'
 import {ServiceEntity} from './service.entity'
+import {ReservationCategoryRateEntity} from './reservation-category-rate.entity'
 import {TenantEntity} from './tenant.entity'
 
 
@@ -63,6 +64,7 @@ updatedAt: Date ;
 deletedAt: Date  | null;
 entries?: EntryEntity[] ;
 reservationServices?: ServiceEntity[] ;
+reservationCategoryRates?: ReservationCategoryRateEntity[] ;
 tenantId: string ;
 tenant?: TenantEntity ;
 }

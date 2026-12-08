@@ -1,0 +1,12 @@
+// Configuration is published and synchronized through its parent Service.
+model ReservationCategoryRate {
+  tenantId    String @map("tenant_id") @db.Uuid
+  category    String @db.VarChar(20)
+  serviceCode ServiceCode @default(ADVANCE_RESERVATION) @map("service_code")
+  rateId      String? @map("rate_id") @db.Uuid
+  service Service @relation(fields: [tenantId, serviceCode], references: [tenantId, code], onDelete: Cascade)
+  rate Rate? @relation(fields: [tenantId, rateId], references: [tenantId, id])
+
+  @@id([tenantId, category])
+  @@map("reservation_category_rates")
+}

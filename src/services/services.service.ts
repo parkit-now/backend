@@ -24,11 +24,32 @@ import {
 } from './reservation-readiness';
 import { ServiceChangesQueryDto } from './dto/service-changes-query.dto';
 import { ServiceDto } from './dto/service.dto';
+import {
+  ReservationCategoryRateInputDto,
+  ReservationCategoryRateDto,
+} from './dto/reservation-category-rate.dto';
 
-type PrismaService_ = Prisma.ServiceGetPayload<Record<string, never>>;
+const CATEGORY_RATES_INCLUDE = {
+  reservationCategoryRates: { include: { rate: true } },
+} as const;
+type PrismaService_ = Prisma.ServiceGetPayload<{
+  include: typeof CATEGORY_RATES_INCLUDE;
+}>;
+
+function categoryRatesOf(
+  service?: PrismaService_,
+): ReservationCategoryRateDto[] {
+  return (service?.reservationCategoryRates ?? []).map(
+    ({ category, rateId, rate }) => ({
+      category,
+      rateId,
+      available: !!rate && rate.isActive && !rate.deletedAt,
+    }),
+  );
+}
 
 function toDto(service: PrismaService_): ServiceDto {
-  return { ...service };
+  return { ...service, reservationCategoryRates: categoryRatesOf(service) };
 }
 
 const RULE_FIELDS = [
@@ -45,6 +66,7 @@ const RULE_FIELDS = [
 type ServiceRow = Pick<
   PrismaService_,
   | 'enabled'
+  | 'version'
   | 'reservationRateId'
   | 'reservableSpots'
   | 'reservationHoursMode'
@@ -53,6 +75,7 @@ type ServiceRow = Pick<
 
 /** Fila sin guardar: los defaults de la columna (ver la migración). */
 const DEFAULT_ROW: ServiceRow = {
+  version: 0,
   enabled: false,
   reservationRateId: null,
   reservableSpots: null,
@@ -68,6 +91,8 @@ const DEFAULT_ROW: ServiceRow = {
 };
 
 export type UpdateServiceInput = {
+  expectedVersion?: number;
+  reservationCategoryRates?: ReservationCategoryRateInputDto[];
   enabled?: boolean;
   reservationRateId?: string | null;
   reservableSpots?: number | null;
@@ -88,6 +113,7 @@ const HOURS_PATH = '/tenants/:tenantId/services/ADVANCE_RESERVATION/hours';
 
 /** Lo que no sale de la fila `services` y hace falta para la readiness. */
 type ReservationContext = {
+  categoryRates: ReservationCategoryRateDto[];
   mpStatus: MpAccountStatus | null;
   capacityTotal: number;
   rateUsable: boolean;
@@ -120,6 +146,8 @@ function toCatalogItem(
   const r = row ?? DEFAULT_ROW;
   return {
     code,
+    version: r.version,
+    reservationCategoryRates: ctx.categoryRates,
     enabled: r.enabled,
     reservationRateId: r.reservationRateId,
     reservableSpots: r.reservableSpots,
@@ -155,12 +183,12 @@ export class ServicesService {
    * reservas futuras. Se carga una vez por request.
    */
   private async loadContext(
-    rateId: string | null,
+    categoryRates: ReservationCategoryRateDto[],
     now = new Date(),
   ): Promise<ReservationContext> {
     const tenantPrisma = this.prisma.getTenantClient();
     const tenantId = this.tenantContext.getTenantIdOrThrow();
-    const [account, tenant, rate, scheduleCount, hourCount, upcoming] =
+    const [account, tenant, scheduleCount, hourCount, upcoming] =
       await Promise.all([
         this.prisma.mpAccount.findUnique({
           where: { tenantId },
@@ -170,12 +198,6 @@ export class ServicesService {
           where: { id: tenantId },
           select: { settings: true },
         }),
-        rateId
-          ? tenantPrisma.rate.findFirst({
-              where: { id: rateId, deletedAt: null, isActive: true },
-              select: { id: true },
-            })
-          : null,
         tenantPrisma.schedule.count(),
         tenantPrisma.reservationHour.count(),
         tenantPrisma.reservation.count({
@@ -193,9 +215,11 @@ export class ServicesService {
         }),
       ]);
     return {
+      categoryRates,
       mpStatus: account?.status ?? null,
       capacityTotal: readCapacity(tenant?.settings ?? {}).total,
-      rateUsable: rate !== null,
+      rateUsable:
+        categoryRates.length > 0 && categoryRates.every((r) => r.available),
       scheduleCount,
       reservationHourCount: hourCount,
       upcomingPaidReservations: upcoming,
@@ -208,10 +232,12 @@ export class ServicesService {
    */
   async listServices(): Promise<ServiceCatalogItemDto[]> {
     const tenantPrisma = this.prisma.getTenantClient();
-    const rows = await tenantPrisma.service.findMany();
+    const rows = await tenantPrisma.service.findMany({
+      include: CATEGORY_RATES_INCLUDE,
+    });
     const byCode = new Map(rows.map((r) => [r.code, r]));
     const reservation = byCode.get(ServiceCode.ADVANCE_RESERVATION);
-    const ctx = await this.loadContext(reservation?.reservationRateId ?? null);
+    const ctx = await this.loadContext(categoryRatesOf(reservation));
 
     return Object.values(ServiceCode).map((code) =>
       toCatalogItem(code, byCode.get(code), ctx),
@@ -224,6 +250,7 @@ export class ServicesService {
     const tenantPrisma = this.prisma.getTenantClient();
 
     const items = await tenantPrisma.service.findMany({
+      include: CATEGORY_RATES_INCLUDE,
       where: { syncSeq: { gt: query.afterSeq } },
       orderBy: [{ syncSeq: 'asc' }],
       take: query.limit,
@@ -255,6 +282,7 @@ export class ServicesService {
     }
     const touchesReservationConfig =
       data.reservationRateId !== undefined ||
+      data.reservationCategoryRates !== undefined ||
       data.reservableSpots !== undefined ||
       RULE_FIELDS.some((field) => data[field] !== undefined);
     if (touchesReservationConfig && code !== ServiceCode.ADVANCE_RESERVATION) {
@@ -266,7 +294,18 @@ export class ServicesService {
         ErrorCodes.SERVICE_CONFIG_NOT_SUPPORTED,
       );
     }
-    await this.assertReservationRateUsable(data.reservationRateId);
+    if (
+      data.reservationRateId !== undefined ||
+      data.reservationVehicleCategories !== undefined
+    ) {
+      throw new FormattedException(
+        'Conflict',
+        HttpStatus.CONFLICT,
+        'Update the client to configure category rates.',
+        SERVICES_PATH,
+        ErrorCodes.CONFLICT,
+      );
+    }
 
     const tenantPrisma = this.prisma.getTenantClient();
     const tenantId = this.tenantContext.getTenantIdOrThrow();
@@ -274,7 +313,10 @@ export class ServicesService {
 
     // Cómo va a quedar la fila: sirve para validar la activación con los datos
     // que se van a guardar y para armar la respuesta.
-    const current = await tenantPrisma.service.findFirst({ where: { code } });
+    const current = await tenantPrisma.service.findFirst({
+      where: { code },
+      include: CATEGORY_RATES_INCLUDE,
+    });
     const merged: ServiceRow = { ...(current ?? DEFAULT_ROW) };
     if (data.enabled !== undefined) merged.enabled = data.enabled;
     if (data.reservationRateId !== undefined)
@@ -287,7 +329,29 @@ export class ServicesService {
       }
     }
     this.assertEarlyArrivalMax(data, merged);
-    const ctx = await this.loadContext(merged.reservationRateId);
+    const mappings = data.reservationCategoryRates;
+    if (mappings !== undefined) {
+      if (
+        data.expectedVersion === undefined ||
+        data.expectedVersion !== (current?.version ?? 0)
+      ) {
+        throw new FormattedException(
+          'Conflict',
+          HttpStatus.CONFLICT,
+          'Refresh the reservation configuration.',
+          SERVICES_PATH,
+          ErrorCodes.CONFLICT,
+        );
+      }
+      for (const mapping of mappings)
+        await this.assertReservationRateUsable(mapping.rateId);
+      merged.reservationVehicleCategories = mappings.map((r) => r.category);
+    }
+    const ctx = await this.loadContext(
+      mappings
+        ? mappings.map((r) => ({ ...r, available: true }))
+        : categoryRatesOf(current ?? undefined),
+    );
 
     // Activar exige la readiness completa; desactivar siempre se permite.
     if (data.enabled === true) {
@@ -327,23 +391,62 @@ export class ServicesService {
       }
     }
 
-    const updated = await tenantPrisma.service.updateMany({
-      where: { tenantId, code },
-      data: updateData,
+    if (mappings)
+      updateData.reservationVehicleCategories =
+        merged.reservationVehicleCategories;
+    const row = await this.prisma.$transaction(async (tx) => {
+      // Serialize capacity changes and keep the same lock order as reservation creation.
+      await tx.$queryRaw`SELECT id FROM public.tenants WHERE id = ${tenantId}::uuid FOR UPDATE`;
+      if (mappings) {
+        for (const rateId of [
+          ...new Set(mappings.map((m) => m.rateId)),
+        ].sort()) {
+          const usable = await tx.$queryRaw<
+            { id: string }[]
+          >`SELECT id FROM public.rates WHERE tenant_id = ${tenantId}::uuid AND id = ${rateId}::uuid AND is_active AND deleted_at IS NULL FOR SHARE`;
+          if (!usable.length)
+            throw new FormattedException(
+              'Bad Request',
+              HttpStatus.BAD_REQUEST,
+              'Reservation rate unavailable.',
+              SERVICES_PATH,
+              ErrorCodes.SERVICE_RESERVATION_RATE_NOT_FOUND,
+            );
+        }
+      }
+      await tx.$queryRaw`SELECT id FROM public.services WHERE tenant_id = ${tenantId}::uuid AND code = ${code}::service_code FOR UPDATE`;
+      if (current) {
+        const updated = await tx.service.updateMany({
+          where: {
+            tenantId,
+            code,
+            ...(data.expectedVersion !== undefined
+              ? { version: data.expectedVersion }
+              : {}),
+          },
+          data: updateData,
+        });
+        if (!updated.count)
+          throw new FormattedException(
+            'Conflict',
+            HttpStatus.CONFLICT,
+            'Refresh the reservation configuration.',
+            SERVICES_PATH,
+            ErrorCodes.CONFLICT,
+          );
+      } else {
+        await tx.service.create({
+          data: { ...merged, version: 1, tenantId, code },
+        });
+      }
+      if (mappings) {
+        await tx.reservationCategoryRate.deleteMany({ where: { tenantId } });
+        await tx.reservationCategoryRate.createMany({
+          data: mappings.map((r) => ({ ...r, tenantId, serviceCode: code })),
+        });
+      }
+      return tx.service.findFirstOrThrow({ where: { tenantId, code } });
     });
-
-    let row: ServiceRow;
-    if (updated.count === 0) {
-      row = await tenantPrisma.service.create({
-        data: {
-          ...merged,
-          code,
-          // tenantId is injected by prismaForTenant(...)
-        } as Prisma.ServiceUncheckedCreateInput,
-      });
-    } else {
-      row = await tenantPrisma.service.findFirstOrThrow({ where: { code } });
-    }
 
     return toCatalogItem(code, row, ctx);
   }
@@ -466,7 +569,7 @@ export class ServicesService {
   /**
    * El cupo de reservas es un subconjunto de la capacidad de la playa
    * (`tenant.settings.capacity.total`): no puede superarla. Sin capacidad
-   * declarada (0) no hay contra qué validar y se acepta.
+   * declarada no se pueden publicar reservas.
    */
   private async assertReservableSpotsFit(
     tenantId: string,
@@ -479,7 +582,7 @@ export class ServicesService {
       select: { settings: true },
     });
     const capacity = readCapacity(tenant?.settings ?? {}).total;
-    if (capacity > 0 && reservableSpots > capacity) {
+    if (capacity <= 0 || reservableSpots > capacity) {
       throw new FormattedException(
         'Bad Request',
         HttpStatus.BAD_REQUEST,

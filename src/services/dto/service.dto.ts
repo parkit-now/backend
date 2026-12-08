@@ -1,7 +1,10 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { ServiceCode } from '@prisma/client';
+import { ReservationCategoryRateDto } from './reservation-category-rate.dto';
 
 export class ServiceDto {
+  @ApiProperty({ type: [ReservationCategoryRateDto] })
+  reservationCategoryRates: ReservationCategoryRateDto[];
   @ApiProperty({ format: 'uuid' })
   id: string;
 

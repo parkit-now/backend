@@ -46,7 +46,7 @@ export function computeReservationReadiness(
 ): ReservationReadiness {
   const spots = input.reservableSpots ?? 0;
   const spotsOk =
-    spots > 0 && (input.capacityTotal <= 0 || spots <= input.capacityTotal);
+    spots > 0 && input.capacityTotal > 0 && spots <= input.capacityTotal;
   const hoursOk =
     input.hoursMode === 'custom'
       ? input.reservationHourCount > 0

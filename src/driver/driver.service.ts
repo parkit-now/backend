@@ -50,7 +50,6 @@ import { CreateQuoteDto, QuoteDto } from './dto/quote.dto';
 import { DriverVehiclesService } from './driver-vehicles.service';
 
 const MAX_RESULTS = 50;
-const SEARCH_CANDIDATES = 200;
 
 const WINDOW_ERRORS: Record<WindowProblem, ErrorCode> = {
   exit_not_after_entry: ErrorCodes.RESERVATION_EXIT_NOT_AFTER_ENTRY,
@@ -77,11 +76,14 @@ type ReservationRate = {
 };
 
 type LotData = {
+  excludedForCategory: boolean;
+  resolvedVehicleCategory: string | null;
+  reservationRates: (ReservationRate & { category: string })[];
   schedules: ScheduleRange[];
   /**
    * Tarifa de reservas configurada en "Servicios → Reservas" (SCRUM-214).
    * `null` si la playa no toma reservas: servicio apagado, sin tarifa (o
-   * borrada/inactiva) o sin cupo. Una sola tarifa, sin distinción de vehículo.
+   * borrada/inactiva) o sin cupo. Se resuelve por categoría del vehículo.
    */
   reservationRate: ReservationRate | null;
   /** Plazas reservables a la vez; `null` si no toma reservas. */
@@ -137,7 +139,12 @@ export class DriverService {
   async findNearby(
     query: NearbyParkingsQueryDto,
     now = new Date(),
+    user?: User,
   ): Promise<DriverNearbyParkingDto[]> {
+    const vehicle =
+      query.vehicleId && user
+        ? await this.driverVehicles.findOwnedForDiscovery(user, query.vehicleId)
+        : undefined;
     const center = { latitude: query.latitude, longitude: query.longitude };
     const radius = query.radiusMeters ?? DEFAULT_RADIUS_METERS;
     const box = boundingBox(center, radius);
@@ -158,15 +165,26 @@ export class DriverService {
         distance: distanceMeters(center, coordinatesOf(tenant)),
       }))
       .filter(({ distance }) => distance <= radius)
-      .sort((left, right) => left.distance - right.distance)
-      .slice(0, MAX_RESULTS);
+      .sort((left, right) => left.distance - right.distance);
 
-    return Promise.all(
-      inRadius.map(async ({ tenant, distance }) => ({
-        ...toParkingDto(tenant, await this.loadLotData(tenant, now), now),
-        distanceMeters: Math.round(distance),
-      })),
+    const results = await Promise.all(
+      inRadius.map(async ({ tenant, distance }) => {
+        const lot = await this.loadLotData(
+          tenant,
+          now,
+          query.vehicleCategory,
+          undefined,
+          vehicle,
+        );
+        return lot.excludedForCategory
+          ? null
+          : {
+              ...toParkingDto(tenant, lot, now),
+              distanceMeters: Math.round(distance),
+            };
+      }),
     );
+    return results.filter((r) => r !== null).slice(0, MAX_RESULTS);
   }
 
   /**
@@ -177,7 +195,12 @@ export class DriverService {
   async searchByName(
     query: SearchParkingsQueryDto,
     now = new Date(),
+    user?: User,
   ): Promise<DriverParkingSearchResultDto[]> {
+    const vehicle =
+      query.vehicleId && user
+        ? await this.driverVehicles.findOwnedForDiscovery(user, query.vehicleId)
+        : undefined;
     const term = query.q.trim();
     if (term.length < SEARCH_MIN_LENGTH) return [];
     const center =
@@ -193,8 +216,6 @@ export class DriverService {
       },
       select: PUBLIC_TENANT_SELECT,
       orderBy: { name: 'asc' },
-      // Tope de candidatos: el orden por distancia se resuelve en memoria.
-      take: SEARCH_CANDIDATES,
     });
 
     const ranked = tenants.map((tenant) => ({
@@ -212,20 +233,45 @@ export class DriverService {
       });
     }
 
-    return Promise.all(
-      ranked.slice(0, SEARCH_MAX_RESULTS).map(async ({ tenant, distance }) => ({
-        ...toParkingDto(tenant, await this.loadLotData(tenant, now), now),
-        distanceMeters: distance === null ? null : Math.round(distance),
-      })),
+    const results = await Promise.all(
+      ranked.map(async ({ tenant, distance }) => {
+        const lot = await this.loadLotData(
+          tenant,
+          now,
+          query.vehicleCategory,
+          undefined,
+          vehicle,
+        );
+        return lot.excludedForCategory
+          ? null
+          : {
+              ...toParkingDto(tenant, lot, now),
+              distanceMeters: distance === null ? null : Math.round(distance),
+            };
+      }),
     );
+    return results.filter((r) => r !== null).slice(0, SEARCH_MAX_RESULTS);
   }
 
   async findOne(
     parkingId: string,
     now = new Date(),
+    vehicleCategory?: string,
+    vehicleId?: string,
+    user?: User,
   ): Promise<DriverParkingDetailDto> {
     const tenant = await this.findPublicTenant(parkingId);
-    const lot = await this.loadLotData(tenant, now);
+    const vehicle =
+      vehicleId && user
+        ? await this.driverVehicles.findOwnedForDiscovery(user, vehicleId)
+        : undefined;
+    const lot = await this.loadLotData(
+      tenant,
+      now,
+      vehicleCategory,
+      undefined,
+      vehicle,
+    );
     return {
       ...toParkingDto(tenant, lot, now),
       schedules: sortSchedules(lot.schedules),
@@ -239,6 +285,13 @@ export class DriverService {
     user: User,
     now = new Date(),
   ): Promise<QuoteDto> {
+    if (!dto.vehiclePlate) {
+      throw unprocessable(
+        'Select one of your vehicles.',
+        `/driver/parkings/${parkingId}/quote`,
+        ErrorCodes.RESERVATION_VEHICLE_NOT_FOUND,
+      );
+    }
     // Con `vehiclePlate`, la cotización conoce el tipo de vehículo y valida
     // que la playa lo acepte, igual que la reserva.
     let vehicleCategory: string | undefined;
@@ -246,6 +299,7 @@ export class DriverService {
       const kind = await this.driverVehicles.findOwnedCategory(
         user,
         dto.vehiclePlate,
+        parkingId,
       );
       if (!kind) {
         throw unprocessable(
@@ -271,14 +325,21 @@ export class DriverService {
     dto: CreateQuoteDto,
     now = new Date(),
     vehicleCategory?: string,
+    tx?: Prisma.TransactionClient,
   ): Promise<{
     quote: QuoteDto;
     reservableSpots: number;
     /** Reglas de la playa a copiar a la reserva (`policySnapshot`). */
     policy: PolicySnapshot;
   }> {
-    const tenant = await this.findPublicTenant(parkingId);
-    const lot = await this.loadLotData(tenant, now);
+    if (tx) {
+      // Same lock order as configuration: capacity, rates, then service.
+      await tx.$queryRaw`SELECT id FROM public.tenants WHERE id = ${parkingId}::uuid FOR SHARE`;
+      await tx.$queryRaw`SELECT id FROM public.rates WHERE tenant_id = ${parkingId}::uuid ORDER BY id FOR SHARE`;
+      await tx.$queryRaw`SELECT id FROM public.services WHERE tenant_id = ${parkingId}::uuid AND code = 'ADVANCE_RESERVATION' FOR SHARE`;
+    }
+    const tenant = await this.findPublicTenant(parkingId, tx);
+    const lot = await this.loadLotData(tenant, now, vehicleCategory, tx);
     const entryAt = new Date(dto.entryAt);
     const exitAt = new Date(dto.exitAt);
     const instance = `/driver/parkings/${parkingId}/quote`;
@@ -291,6 +352,13 @@ export class DriverService {
         `Invalid reservation window: ${windowProblem}.`,
         instance,
         WINDOW_ERRORS[windowProblem],
+      );
+    }
+    if (lot.excludedForCategory) {
+      throw unprocessable(
+        'Vehicle category not accepted.',
+        instance,
+        ErrorCodes.RESERVATION_VEHICLE_CATEGORY_NOT_ACCEPTED,
       );
     }
     const rate = lot.reservationRate;
@@ -335,15 +403,14 @@ export class DriverService {
       );
     }
 
-    const durationMinutes = Math.round(
-      (exitAt.getTime() - entryAt.getTime()) / 60_000,
-    );
+    const elapsedMinutes = (exitAt.getTime() - entryAt.getTime()) / 60_000;
+    const durationMinutes = Math.floor(elapsedMinutes);
     const quote: QuoteDto = {
       parkingId: tenant.id,
       entryAt: entryAt.toISOString(),
       exitAt: exitAt.toISOString(),
       durationMinutes,
-      totalArs: calcStayPrice(durationMinutes, {
+      totalArs: calcStayPrice(elapsedMinutes, {
         hour: rate.hourPriceArs,
         fraction: rate.fractionPriceArs,
         mediaEstadia: rate.mediaEstadiaPriceArs,
@@ -368,8 +435,11 @@ export class DriverService {
   }
 
   /** Viva, activa y con ubicación publicada; si no, para el conductor no existe. */
-  private async findPublicTenant(parkingId: string): Promise<PublicTenant> {
-    const tenant = await this.prisma.tenant.findFirst({
+  private async findPublicTenant(
+    parkingId: string,
+    tx?: Prisma.TransactionClient,
+  ): Promise<PublicTenant> {
+    const tenant = await (tx ?? this.prisma).tenant.findFirst({
       where: {
         id: parkingId,
         // Sin esto, un conductor podría RESERVAR Y PAGAR en una playa dada de
@@ -394,9 +464,22 @@ export class DriverService {
     return tenant;
   }
 
-  private async loadLotData(tenant: PublicTenant, now: Date): Promise<LotData> {
+  private async loadLotData(
+    tenant: PublicTenant,
+    now: Date,
+    vehicleCategory?: string,
+    tx?: Prisma.TransactionClient,
+    vehicle?: { brand: string | null; model: string | null },
+  ): Promise<LotData> {
     const tenantId = tenant.id;
-    const tenantPrisma = prismaForTenant(this.prisma, tenantId);
+    if (vehicle)
+      vehicleCategory =
+        (await this.driverVehicles.resolveParkingCategory(
+          tenantId,
+          vehicle,
+          tx,
+        )) ?? undefined;
+    const tenantPrisma = tx ?? prismaForTenant(this.prisma, tenantId);
     const [
       schedules,
       reservationService,
@@ -406,10 +489,11 @@ export class DriverService {
       todays,
     ] = await Promise.all([
       tenantPrisma.schedule.findMany({
+        where: { tenantId },
         select: { day: true, openMinute: true, closeMinute: true },
       }),
       tenantPrisma.service.findFirst({
-        where: { code: ServiceCode.ADVANCE_RESERVATION },
+        where: { tenantId, code: ServiceCode.ADVANCE_RESERVATION },
         select: {
           enabled: true,
           reservableSpots: true,
@@ -422,38 +506,35 @@ export class DriverService {
           earlyArrivalMinutes: true,
           graceMinutes: true,
           earlyArrivalMaxMinutes: true,
-          reservationRate: {
-            select: {
-              name: true,
-              hourPriceArs: true,
-              fractionPriceArs: true,
-              mediaEstadiaPriceArs: true,
-              stayPriceArs: true,
-              isActive: true,
-              deletedAt: true,
-            },
-          },
+          reservationCategoryRates: { include: { rate: true } },
         },
       }),
       tenantPrisma.reservationHour.findMany({
+        where: { tenantId },
         select: { day: true, openMinute: true, closeMinute: true },
       }),
       // `MpAccount` es global: cliente base, filtrado a mano por playa. Sólo
       // el estado; los tokens no se leen acá.
-      this.prisma.mpAccount.findUnique({
+      (tx ?? this.prisma).mpAccount.findUnique({
         where: { tenantId },
         select: { status: true },
       }),
-      tenantPrisma.entry.count({ where: { leftAt: null, deletedAt: null } }),
+      tenantPrisma.entry.count({
+        where: { tenantId, leftAt: null, deletedAt: null },
+      }),
       // Reservas de hoy que retienen lugar: las que todavía no vencieron lo
       // ocupan (SCRUM-261) hasta que el auto entra (ver countReservedHeld).
       tenantPrisma.reservation.findMany({
-        where: reservedTodayWhere(now),
+        where: { tenantId, ...reservedTodayWhere(now) },
         select: RESERVED_HELD_SELECT,
       }),
     ]);
 
-    const rate = reservationService?.reservationRate;
+    const mappings = reservationService?.reservationCategoryRates ?? [];
+    const rate = mappings.find((m) => m.category === vehicleCategory)?.rate;
+    const availableCategories = mappings
+      .filter((m) => m.rate?.isActive && !m.rate.deletedAt)
+      .map((m) => m.category);
     const spots = reservationService?.reservableSpots ?? 0;
     const rateUsable = !!rate && rate.isActive && !rate.deletedAt;
     // Mismo criterio que la activación del dueño (ver ServicesService): el
@@ -463,18 +544,37 @@ export class DriverService {
       mpStatus: mpAccount?.status ?? null,
       reservableSpots: spots,
       capacityTotal: readCapacity(tenant.settings).total,
-      rateUsable,
+      rateUsable: availableCategories.length > 0,
       vehicleCategories: reservationService?.reservationVehicleCategories ?? [],
       hoursMode: reservationService?.reservationHoursMode ?? 'opening',
       scheduleCount: schedules.length,
       reservationHourCount: reservationRanges.length,
     });
-    const takesReservations =
-      reservationService?.enabled === true && readiness.ready && rateUsable;
+    const operational = reservationService?.enabled === true && readiness.ready;
+    const excludedForCategory =
+      !!vehicleCategory &&
+      operational &&
+      !mappings.some((m) => m.category === vehicleCategory);
+    const published = operational && !excludedForCategory;
+    const takesReservations = published && rateUsable;
     const graceMinutes =
       reservationService?.graceMinutes ?? DEFAULT_GRACE_MINUTES;
 
     return {
+      excludedForCategory,
+      resolvedVehicleCategory: vehicleCategory ?? null,
+      reservationRates: published
+        ? mappings
+            .filter((m) => m.rate?.isActive && !m.rate.deletedAt)
+            .map((m) => ({
+              category: m.category,
+              name: m.rate!.name,
+              hourPriceArs: Number(m.rate!.hourPriceArs),
+              fractionPriceArs: Number(m.rate!.fractionPriceArs),
+              mediaEstadiaPriceArs: Number(m.rate!.mediaEstadiaPriceArs),
+              stayPriceArs: Number(m.rate!.stayPriceArs),
+            }))
+        : [],
       schedules,
       reservationRate: takesReservations
         ? {
@@ -485,12 +585,13 @@ export class DriverService {
             stayPriceArs: Number(rate.stayPriceArs),
           }
         : null,
-      reservableSpots: takesReservations ? spots : null,
+      reservableSpots: published ? spots : null,
       reservation:
-        takesReservations && reservationService
+        published &&
+        (!vehicleCategory || takesReservations) &&
+        reservationService
           ? {
-              vehicleCategories:
-                reservationService.reservationVehicleCategories,
+              vehicleCategories: availableCategories,
               hoursMode: reservationService.reservationHoursMode,
               hours: effectiveReservationHours(
                 reservationService.reservationHoursMode,
@@ -552,9 +653,16 @@ function toParkingDto(
     ...coordinatesOf(tenant),
     availableSpots: availableSpots(total, lot.occupied, lot.reservedToday),
     totalSpots: total > 0 ? total : null,
-    acceptsReservations: lot.reservationRate !== null,
+    acceptsReservations:
+      lot.reservationRate !== null ||
+      (!lot.resolvedVehicleCategory && lot.reservationRates.length > 0),
+    reservationRates: lot.reservationRates,
+    resolvedVehicleCategory: lot.resolvedVehicleCategory,
     reservationHourPriceArs: lot.reservationRate?.hourPriceArs ?? null,
     reservationFractionPriceArs: lot.reservationRate?.fractionPriceArs ?? null,
+    reservationMediaEstadiaPriceArs:
+      lot.reservationRate?.mediaEstadiaPriceArs ?? null,
+    reservationStayPriceArs: lot.reservationRate?.stayPriceArs ?? null,
     reservationVehicleCategories: lot.reservation?.vehicleCategories ?? null,
     reservationHours: lot.reservation
       ? sortSchedules(lot.reservation.hours)

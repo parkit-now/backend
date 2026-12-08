@@ -23,6 +23,7 @@ model Service {
   // las prohíbe en otros códigos. FK COMPUESTA como en Vehicle; el ON DELETE
   // SET NULL (reservation_rate_id) vive sólo en el SQL.
   reservationRateId String? @map("reservation_rate_id") @db.Uuid
+  reservationCategoryRates ReservationCategoryRate[]
   reservationRate   Rate?   @relation(fields: [tenantId, reservationRateId], references: [tenantId, id], map: "services_tenant_reservation_rate_fkey")
   reservableSpots   Int?    @map("reservable_spots")
 

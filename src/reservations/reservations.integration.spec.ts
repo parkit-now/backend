@@ -44,6 +44,7 @@ describe('reservas: recorrido completo (integración del módulo)', () => {
     entryAt: ENTRY.toISOString(),
     exitAt: EXIT.toISOString(),
     returnUrl: 'parkit://reservas',
+    pricingVersion: 2,
   };
 
   const create = () => driver.create(USER, input, NOW);

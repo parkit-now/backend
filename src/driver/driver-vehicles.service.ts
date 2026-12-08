@@ -171,12 +171,62 @@ export class DriverVehiclesService {
    * patente no es de ninguno de sus vehículos (reservas, SCRUM-285). La
    * categoría decide si la playa deja reservar.
    */
-  async findOwnedCategory(user: User, plate: string): Promise<string | null> {
-    const vehicle = await this.prisma.driverVehicle.findUnique({
+  async findOwnedCategory(
+    user: User,
+    plate: string,
+    parkingId?: string,
+    tx?: Tx,
+  ): Promise<string | null> {
+    const vehicle = await (tx ?? this.prisma).driverVehicle.findUnique({
       where: { userId_plate: { userId: user.id, plate } },
-      select: { category: true },
+      select: { category: true, brand: true, model: true },
     });
-    return vehicle?.category ?? null;
+    if (!vehicle) return null;
+    if (!parkingId) return vehicle.category;
+    const category = await this.resolveParkingCategory(parkingId, vehicle, tx);
+    if (!category)
+      throw new FormattedException(
+        'Unprocessable Entity',
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'The vehicle model is not classified by this parking lot.',
+        VEHICLES_PATH,
+        ErrorCodes.RESERVATION_VEHICLE_MODEL_NOT_CLASSIFIED,
+      );
+    return category;
+  }
+
+  async findOwnedForDiscovery(user: User, vehicleId: string) {
+    const vehicle = await this.prisma.driverVehicle.findFirst({
+      where: { id: vehicleId, userId: user.id },
+      select: { brand: true, model: true, category: true },
+    });
+    if (!vehicle)
+      throw failure(
+        HttpStatus.NOT_FOUND,
+        'Vehicle not found.',
+        VEHICLES_PATH,
+        ErrorCodes.DRIVER_VEHICLE_NOT_FOUND,
+      );
+    return vehicle;
+  }
+
+  async resolveParkingCategory(
+    tenantId: string,
+    vehicle: { brand: string | null; model: string | null },
+    tx?: Tx,
+  ): Promise<string | null> {
+    if (!vehicle.brand || !vehicle.model) return null;
+    const row = await (tx ?? this.prisma).vehicle.findFirst({
+      where: {
+        tenantId,
+        deletedAt: null,
+        brand: { equals: vehicle.brand.trim(), mode: 'insensitive' },
+        model: { equals: vehicle.model.trim(), mode: 'insensitive' },
+        type: { deletedAt: null },
+      },
+      select: { type: { select: { category: true } } },
+    });
+    return row?.type.category ?? null;
   }
 
   /**

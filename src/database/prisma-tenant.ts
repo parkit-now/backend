@@ -51,6 +51,7 @@ const TENANT_MODELS: readonly string[] = [
   'invoice',
   'reservation',
   'reservationhour',
+  'reservationcategoryrate',
 ];
 
 const READ_OPS = new Set([

@@ -61,6 +61,7 @@ describe('EntitiesService', () => {
     paymentMethod: { updateMany: jest.fn(), update: jest.fn() },
   };
   const mockPrisma = {
+    service: { findFirst: jest.fn().mockResolvedValue(null) },
     tenant: { findUnique: jest.fn(), update: jest.fn() },
     paymentMethod: {
       findMany: jest.fn(),

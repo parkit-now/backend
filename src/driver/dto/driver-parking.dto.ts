@@ -1,4 +1,4 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { ScheduleDay } from '@prisma/client';
 import { RESERVABLE_VEHICLE_CATEGORY_API_PROPERTY } from '../../vehicle-categories/dto/vehicle-category.dto';
 
@@ -55,7 +55,30 @@ export class DriverReservationRulesDto {
   graceMinutes: number;
 }
 
+export class DriverReservationRateDto {
+  @ApiProperty() category: string;
+  @ApiProperty() name: string;
+  @ApiProperty() hourPriceArs: number;
+  @ApiProperty() fractionPriceArs: number;
+  @ApiProperty() mediaEstadiaPriceArs: number;
+  @ApiProperty() stayPriceArs: number;
+}
+
 export class DriverParkingDto {
+  @ApiPropertyOptional({
+    type: [DriverReservationRateDto],
+    description: 'Tarifas operativas publicadas por categoría.',
+  })
+  reservationRates?: DriverReservationRateDto[];
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description:
+      'Categoría del modelo en este estacionamiento; null si no se pudo identificar.',
+  })
+  resolvedVehicleCategory?: string | null;
+
   @ApiProperty({ format: 'uuid' })
   id: string;
 
@@ -93,8 +116,7 @@ export class DriverParkingDto {
     type: Number,
     nullable: true,
     description:
-      'Precio de la hora de la tarifa de reservas en ARS, igual para cualquier ' +
-      'vehículo. null si la playa no toma reservas.',
+      'Precio de la hora para la categoría consultada. null si no toma reservas.',
   })
   reservationHourPriceArs: number | null;
 
@@ -106,6 +128,20 @@ export class DriverParkingDto {
       'null si la playa no toma reservas.',
   })
   reservationFractionPriceArs: number | null;
+
+  @ApiProperty({
+    type: Number,
+    nullable: true,
+    description: 'Tope de media estadía en ARS; 0 sin tope, null sin reservas.',
+  })
+  reservationMediaEstadiaPriceArs: number | null;
+
+  @ApiProperty({
+    type: Number,
+    nullable: true,
+    description: 'Tope de estadía en ARS; 0 sin tope, null sin reservas.',
+  })
+  reservationStayPriceArs: number | null;
 
   @ApiProperty({
     ...RESERVABLE_VEHICLE_CATEGORY_API_PROPERTY,

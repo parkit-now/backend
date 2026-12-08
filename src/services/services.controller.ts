@@ -85,6 +85,8 @@ export class ServicesController {
   @ApiParam({ name: 'code', description: 'Service code (ServiceCode enum)' })
   async update(@Param('code') code: string, @Body() dto: UpdateServiceDto) {
     return this.servicesService.updateService(code, {
+      expectedVersion: dto.expectedVersion,
+      reservationCategoryRates: dto.reservationCategoryRates,
       enabled: dto.enabled,
       reservationRateId: dto.reservationRateId,
       reservableSpots: dto.reservableSpots,

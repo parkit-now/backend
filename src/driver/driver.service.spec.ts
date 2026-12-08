@@ -1,3 +1,4 @@
+import { beforeEach, describe, expect, it, jest } from 'bun:test';
 import { HttpStatus } from '@nestjs/common';
 import {
   MpAccountStatus,
@@ -9,6 +10,7 @@ import { PrismaService } from '../database/prisma.service';
 import { FormattedException } from '../utils/exceptions/http-exception/formatted-exeption';
 import { DriverVehiclesService } from './driver-vehicles.service';
 import { DriverService } from './driver.service';
+import { calcStayPrice } from '../entries/pricing';
 
 const mockTenantClient = {
   schedule: { findMany: jest.fn() },
@@ -55,7 +57,14 @@ const reservationRate = (hour: number, overrides: object = {}) => ({
 });
 
 /** Fila del servicio de reservas lista para tomar reservas (defaults de la migración). */
-const reservationService = (overrides: object = {}) => ({
+const reservationService = (
+  overrides: {
+    reservationRate?: ReturnType<typeof reservationRate> | null;
+    reservationVehicleCategories?: string[];
+    reservationCategoryRates?: unknown[];
+    [key: string]: unknown;
+  } = {},
+) => ({
   enabled: true,
   reservableSpots: 5,
   reservationVehicleCategories: ['car', 'suv'],
@@ -66,7 +75,15 @@ const reservationService = (overrides: object = {}) => ({
   earlyArrivalMinutes: 15,
   graceMinutes: 30,
   earlyArrivalMaxMinutes: 60,
-  reservationRate: reservationRate(1800),
+  reservationCategoryRates: (
+    overrides.reservationVehicleCategories ?? ['car', 'suv']
+  ).map((category) => ({
+    category,
+    rate:
+      overrides.reservationRate === undefined
+        ? reservationRate(1800)
+        : overrides.reservationRate,
+  })),
   ...overrides,
 });
 
@@ -76,7 +93,11 @@ describe('DriverService', () => {
     mpAccount: { findUnique: jest.fn() },
     $extends: jest.fn(() => mockTenantClient),
   };
-  const driverVehicles = { findOwnedCategory: jest.fn() };
+  const driverVehicles = {
+    findOwnedCategory: jest.fn(),
+    findOwnedForDiscovery: jest.fn(),
+    resolveParkingCategory: jest.fn(),
+  };
   const service = new DriverService(
     prisma as unknown as PrismaService,
     driverVehicles as unknown as DriverVehiclesService,
@@ -101,6 +122,172 @@ describe('DriverService', () => {
     driverVehicles.findOwnedCategory.mockResolvedValue('car');
     mockTenantClient.entry.count.mockResolvedValue(8);
     mockTenantClient.reservation.findMany.mockResolvedValue([]);
+  });
+
+  describe('precios por categoría', () => {
+    it('clasifica el vehículo identificado por modelo dentro de cada playa', async () => {
+      driverVehicles.findOwnedForDiscovery.mockResolvedValue({
+        brand: 'Toyota',
+        model: 'Corolla Cross',
+        category: 'car',
+      });
+      driverVehicles.resolveParkingCategory.mockResolvedValue('suv');
+      const detail = await service.findOne(
+        tenant.id,
+        NOW,
+        undefined,
+        'vehicle-owned',
+        USER,
+      );
+      expect(detail.resolvedVehicleCategory).toBe('suv');
+      expect(detail.reservationHourPriceArs).toBe(1800);
+      expect(driverVehicles.findOwnedForDiscovery).toHaveBeenCalledWith(
+        USER,
+        'vehicle-owned',
+      );
+      expect(driverVehicles.resolveParkingCategory).toHaveBeenCalledWith(
+        tenant.id,
+        { brand: 'Toyota', model: 'Corolla Cross', category: 'car' },
+        undefined,
+      );
+    });
+
+    it('si no se reconoce el modelo ofrece las tarifas por categoría sin elegir una', async () => {
+      driverVehicles.findOwnedForDiscovery.mockResolvedValue({
+        brand: 'Toyota',
+        model: null,
+        category: 'car',
+      });
+      driverVehicles.resolveParkingCategory.mockResolvedValue(null);
+      const detail = await service.findOne(
+        tenant.id,
+        NOW,
+        undefined,
+        'vehicle-owned',
+        USER,
+      );
+      expect(detail.reservationHourPriceArs).toBeNull();
+      expect(detail.resolvedVehicleCategory).toBeNull();
+      expect(detail.reservationRates?.map((rate) => rate.category)).toEqual([
+        'car',
+        'suv',
+      ]);
+    });
+
+    it('publica tarifas por categoría sin inventar un precio único y oculta las pendientes', async () => {
+      expect(await service.findOne(tenant.id, NOW)).toMatchObject({
+        acceptsReservations: true,
+        reservationRates: expect.arrayContaining([
+          expect.objectContaining({ category: 'car' }),
+          expect.objectContaining({ category: 'suv' }),
+        ]) as unknown,
+        reservationHourPriceArs: null,
+      });
+      mockTenantClient.service.findFirst.mockResolvedValue(
+        reservationService({ reservationRate: null }),
+      );
+      expect(
+        await service.searchByName(
+          { q: 'Once', vehicleCategory: 'pickup' },
+          NOW,
+        ),
+      ).toHaveLength(1);
+    });
+
+    it('solo oculta categorías no habilitadas; una tarifa pausada mantiene la playa visible y sin precio', async () => {
+      mockTenantClient.service.findFirst.mockResolvedValue(
+        reservationService({
+          reservationCategoryRates: [
+            {
+              category: 'car',
+              rate: reservationRate(1800, { isActive: false }),
+            },
+            { category: 'suv', rate: reservationRate(3000) },
+          ],
+        }),
+      );
+      const [paused] = await service.searchByName(
+        { q: 'Once', vehicleCategory: 'car' },
+        NOW,
+      );
+      expect(paused).toMatchObject({
+        acceptsReservations: false,
+        reservationHourPriceArs: null,
+        reservationVehicleCategories: null,
+      });
+      const [available] = await service.searchByName(
+        { q: 'Once', vehicleCategory: 'suv' },
+        NOW,
+      );
+      expect(available.reservationHourPriceArs).toBe(3000);
+      expect(
+        await service.searchByName(
+          { q: 'Once', vehicleCategory: 'pickup' },
+          NOW,
+        ),
+      ).toEqual([]);
+    });
+
+    it('mantiene el límite previo de 24 horas para reservas', async () => {
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await expect(
+        service.quote(
+          tenant.id,
+          {
+            vehiclePlate: 'AB123CD',
+            entryAt: ar('2026-09-28T00:00:00').toISOString(),
+            exitAt: ar('2026-09-29T00:01:00').toISOString(),
+          },
+          USER,
+          NOW,
+        ),
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({
+          code: 'RESERVATION_STAY_TOO_LONG',
+        }) as unknown,
+      });
+    });
+
+    it('filtra compatibilidad antes de limitar el listado', async () => {
+      prisma.tenant.findMany.mockResolvedValue(
+        Array.from({ length: 25 }, (_, i) => ({ ...tenant, id: `lot-${i}` })),
+      );
+      for (let i = 0; i < 20; i++)
+        mockTenantClient.service.findFirst.mockResolvedValueOnce(
+          reservationService({ reservationVehicleCategories: ['suv'] }),
+        );
+      expect(
+        await service.searchByName({ q: 'Once', vehicleCategory: 'car' }, NOW),
+      ).toHaveLength(5);
+    });
+
+    it.each([1, 59, 60, 61, 65, 66, 359, 360, 719, 720, 721, 725, 1439, 1440])(
+      'usa el motor completo para %i minutos',
+      async (minutes) => {
+        mockTenantClient.schedule.findMany.mockResolvedValue(
+          Object.values(ScheduleDay).map((day) => ({
+            day,
+            openMinute: 0,
+            closeMinute: 1440,
+          })),
+        );
+        const entry = ar('2026-09-28T00:00:00');
+        const dto = {
+          vehiclePlate: 'AB123CD',
+          entryAt: entry.toISOString(),
+          exitAt: new Date(entry.getTime() + minutes * 60000).toISOString(),
+        };
+        const quote = await service.quote(tenant.id, dto, USER, NOW);
+        expect(quote.totalArs).toBe(
+          calcStayPrice(minutes, {
+            hour: 1800,
+            fraction: 150,
+            mediaEstadia: 10800,
+            stay: 18000,
+          }),
+        );
+      },
+    );
   });
 
   describe('searchByName', () => {
@@ -180,7 +367,12 @@ describe('DriverService', () => {
   describe('findNearby', () => {
     it('arma el contrato público con disponibilidad y precio de reserva', async () => {
       const [parking] = await service.findNearby(
-        { latitude: -34.6037, longitude: -58.3816, radiusMeters: 5000 },
+        {
+          latitude: -34.6037,
+          longitude: -58.3816,
+          radiusMeters: 5000,
+          vehicleCategory: 'car',
+        },
         NOW,
       );
 
@@ -191,6 +383,8 @@ describe('DriverService', () => {
         acceptsReservations: true,
         reservationHourPriceArs: 1800,
         reservationFractionPriceArs: 150,
+        reservationMediaEstadiaPriceArs: 10800,
+        reservationStayPriceArs: 18000,
         reservationVehicleCategories: ['car', 'suv'],
         reservationRules: {
           acceptanceMode: 'auto',
@@ -240,7 +434,12 @@ describe('DriverService', () => {
       );
 
       const [parking] = await service.findNearby(
-        { latitude: -34.6037, longitude: -58.3816, radiusMeters: 5000 },
+        {
+          latitude: -34.6037,
+          longitude: -58.3816,
+          radiusMeters: 5000,
+          vehicleCategory: 'car',
+        },
         NOW,
       );
       expect(parking).toMatchObject({
@@ -266,7 +465,12 @@ describe('DriverService', () => {
         prisma.mpAccount.findUnique.mockResolvedValue(account);
 
         const [parking] = await service.findNearby(
-          { latitude: -34.6037, longitude: -58.3816, radiusMeters: 5000 },
+          {
+            latitude: -34.6037,
+            longitude: -58.3816,
+            radiusMeters: 5000,
+            vehicleCategory: 'car',
+          },
           NOW,
         );
         expect(parking.acceptsReservations).toBe(false);
@@ -286,7 +490,12 @@ describe('DriverService', () => {
       ]);
 
       const [parking] = await service.findNearby(
-        { latitude: -34.6037, longitude: -58.3816, radiusMeters: 5000 },
+        {
+          latitude: -34.6037,
+          longitude: -58.3816,
+          radiusMeters: 5000,
+          vehicleCategory: 'car',
+        },
         NOW,
       );
       expect(parking.reservationHours).toEqual([
@@ -300,7 +509,12 @@ describe('DriverService', () => {
         reservationService({ reservationHoursMode: 'custom' }),
       );
       const [parking] = await service.findNearby(
-        { latitude: -34.6037, longitude: -58.3816, radiusMeters: 5000 },
+        {
+          latitude: -34.6037,
+          longitude: -58.3816,
+          radiusMeters: 5000,
+          vehicleCategory: 'car',
+        },
         NOW,
       );
       expect(parking.acceptsReservations).toBe(false);
@@ -318,7 +532,12 @@ describe('DriverService', () => {
       held(ar('2026-09-27T14:30:00'), { graceMinutes: 120 }),
     ]);
     const [parking] = await service.findNearby(
-      { latitude: -34.6037, longitude: -58.3816, radiusMeters: 5000 },
+      {
+        latitude: -34.6037,
+        longitude: -58.3816,
+        radiusMeters: 5000,
+        vehicleCategory: 'car',
+      },
       NOW,
     );
     expect(parking.availableSpots).toBe(11);
@@ -331,7 +550,12 @@ describe('DriverService', () => {
       held(ar('2026-09-27T11:00:00')), // vencida: no ocupa
     ]);
     const [parking] = await service.findNearby(
-      { latitude: -34.6037, longitude: -58.3816, radiusMeters: 5000 },
+      {
+        latitude: -34.6037,
+        longitude: -58.3816,
+        radiusMeters: 5000,
+        vehicleCategory: 'car',
+      },
       NOW,
     );
     // 20 de capacidad − 8 adentro − 2 reservas vigentes.
@@ -343,7 +567,12 @@ describe('DriverService', () => {
       { ...held(ar('2026-09-27T15:40:00')), status: 'checked_in' },
     ]);
     const [parking] = await service.findNearby(
-      { latitude: -34.6037, longitude: -58.3816, radiusMeters: 5000 },
+      {
+        latitude: -34.6037,
+        longitude: -58.3816,
+        radiusMeters: 5000,
+        vehicleCategory: 'car',
+      },
       NOW,
     );
     // 20 de capacidad − 8 adentro (incluido el de la reserva) − 0.
@@ -356,6 +585,7 @@ describe('DriverService', () => {
 
   describe('quote', () => {
     const window = {
+      vehiclePlate: 'AB123CD',
       entryAt: ar('2026-09-28T10:00:00').toISOString(),
       exitAt: ar('2026-09-28T13:00:00').toISOString(),
     };
@@ -369,6 +599,32 @@ describe('DriverService', () => {
         rate: { name: 'RESERVAS', hourPriceArs: 1800 },
       });
     });
+
+    it.each([0.5, 60.9, 65.9])(
+      'cotiza %s minutos sin redondear segundos hacia arriba',
+      async (minutes) => {
+        const quote = await service.quote(
+          'tenant-once',
+          {
+            ...window,
+            exitAt: new Date(
+              Date.parse(window.entryAt) + minutes * 60_000,
+            ).toISOString(),
+          },
+          USER,
+          NOW,
+        );
+        expect(quote.durationMinutes).toBe(Math.floor(minutes));
+        expect(quote.totalArs).toBe(
+          calcStayPrice(minutes, {
+            hour: quote.rate.hourPriceArs,
+            fraction: quote.rate.fractionPriceArs,
+            mediaEstadia: quote.rate.mediaEstadiaPriceArs,
+            stay: quote.rate.stayPriceArs,
+          }),
+        );
+      },
+    );
 
     it('copia el tope de llegada anticipada al snapshot de la reserva', async () => {
       mockTenantClient.service.findFirst.mockResolvedValue(
@@ -406,6 +662,7 @@ describe('DriverService', () => {
         service.quote(
           'tenant-once',
           {
+            vehiclePlate: 'AB123CD',
             entryAt: ar('2026-09-28T21:00:00').toISOString(),
             exitAt: ar('2026-09-29T01:00:00').toISOString(),
           },
@@ -433,6 +690,7 @@ describe('DriverService', () => {
         service.quote(
           'tenant-once',
           {
+            vehiclePlate: 'AB123CD',
             entryAt: ar('2026-10-06T10:00:00').toISOString(),
             exitAt: ar('2026-10-06T12:00:00').toISOString(),
           },
@@ -454,6 +712,7 @@ describe('DriverService', () => {
         expect(driverVehicles.findOwnedCategory).toHaveBeenCalledWith(
           USER,
           'AB123CD',
+          'tenant-once',
         );
       });
 
@@ -487,8 +746,17 @@ describe('DriverService', () => {
         );
       });
 
-      it('sin patente no valida el tipo de vehículo', async () => {
-        await service.quote('tenant-once', window, USER, NOW);
+      it('sin patente no devuelve una tarifa arbitraria', async () => {
+        await expectRejection(
+          service.quote(
+            'tenant-once',
+            { ...window, vehiclePlate: undefined },
+            USER,
+            NOW,
+          ),
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'RESERVATION_VEHICLE_NOT_FOUND',
+        );
         expect(driverVehicles.findOwnedCategory).not.toHaveBeenCalled();
       });
 
@@ -517,6 +785,7 @@ describe('DriverService', () => {
       });
 
       const tuesday = (from: string, to: string) => ({
+        vehiclePlate: 'AB123CD',
         entryAt: ar(`2026-09-29T${from}:00`).toISOString(),
         exitAt: ar(`2026-09-29T${to}:00`).toISOString(),
       });
@@ -548,6 +817,7 @@ describe('DriverService', () => {
           service.quote(
             'tenant-once',
             {
+              vehiclePlate: 'AB123CD',
               entryAt: ar('2026-09-29T21:00:00').toISOString(),
               exitAt: ar('2026-09-30T01:00:00').toISOString(),
             },
