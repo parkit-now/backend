@@ -1,6 +1,7 @@
 
 import {ServiceCode} from '@prisma/client'
 import {ApiProperty} from '@nestjs/swagger'
+import {ReservationCategoryRateEntity} from './reservation-category-rate.entity'
 import {RateEntity} from './rate.entity'
 import {TenantEntity} from './tenant.entity'
 
@@ -33,6 +34,7 @@ createdAt: Date ;
 })
 updatedAt: Date ;
 reservationRateId: string  | null;
+reservationCategoryRates?: ReservationCategoryRateEntity[] ;
 reservationRate?: RateEntity  | null;
 @ApiProperty({
   type: `integer`,

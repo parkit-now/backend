@@ -1,3 +1,4 @@
+import { beforeEach, describe, expect, it, jest } from 'bun:test';
 import { HttpStatus } from '@nestjs/common';
 import { MpAccountStatus, ScheduleDay, ServiceCode } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
@@ -8,6 +9,8 @@ const RATE_ID = '0192f2a0-0000-7000-8000-000000000001';
 
 /** Fila de `services` con los defaults de la migración. */
 const row = (overrides: object = {}) => ({
+  version: 0,
+  reservationCategoryRates: [],
   enabled: false,
   reservationRateId: null,
   reservableSpots: null,
@@ -27,6 +30,13 @@ const row = (overrides: object = {}) => ({
 const readyRow = (overrides: object = {}) =>
   row({
     reservationRateId: RATE_ID,
+    reservationCategoryRates: [
+      {
+        category: 'car',
+        rateId: RATE_ID,
+        rate: { isActive: true, deletedAt: null },
+      },
+    ],
     reservableSpots: 6,
     reservationVehicleCategories: ['car'],
     ...overrides,
@@ -53,7 +63,9 @@ describe('ServicesService', () => {
     reservation: { count: jest.fn() },
   };
   const mockTx = {
-    service: { updateMany: jest.fn(), create: jest.fn() },
+    service: mockTenant.service,
+    $queryRaw: jest.fn(),
+    reservationCategoryRate: { deleteMany: jest.fn(), createMany: jest.fn() },
     reservationHour: { deleteMany: jest.fn(), createMany: jest.fn() },
   };
   const mockPrisma = {
@@ -73,7 +85,10 @@ describe('ServicesService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockTenant.rate.findFirst.mockResolvedValue({ id: RATE_ID });
-    mockTenant.service.findFirst.mockResolvedValue(null);
+    mockTenant.service.findFirst.mockResolvedValue(row());
+    mockTenant.service.findFirstOrThrow.mockResolvedValue(row());
+    mockTenant.service.updateMany.mockResolvedValue({ count: 1 });
+    mockTx.$queryRaw.mockResolvedValue([{ id: RATE_ID }]);
     mockTenant.schedule.count.mockResolvedValue(7);
     mockTenant.schedule.findMany.mockResolvedValue([
       range(ScheduleDay.monday, 8, 20),
@@ -103,6 +118,10 @@ describe('ServicesService', () => {
       await expect(service.listServices()).resolves.toEqual([
         {
           code: ServiceCode.ADVANCE_RESERVATION,
+          version: 0,
+          reservationCategoryRates: [
+            { category: 'car', rateId: RATE_ID, available: true },
+          ],
           enabled: true,
           reservationRateId: RATE_ID,
           reservableSpots: 6,
@@ -168,7 +187,12 @@ describe('ServicesService', () => {
       ]);
 
       mockTenant.schedule.count.mockResolvedValue(7);
-      mockTenant.rate.findFirst.mockResolvedValue(null);
+      mockTenant.service.findMany.mockResolvedValue([
+        readyRow({
+          code: ServiceCode.ADVANCE_RESERVATION,
+          reservationCategoryRates: [],
+        }),
+      ]);
       expect((await service.listServices())[0].readiness.missing).toEqual([
         'rate',
       ]);
@@ -184,7 +208,11 @@ describe('ServicesService', () => {
 
       const result = await service.updateService(
         ServiceCode.ADVANCE_RESERVATION,
-        { reservationRateId: RATE_ID, reservableSpots: 6 },
+        {
+          expectedVersion: 0,
+          reservationCategoryRates: [{ category: 'car', rateId: RATE_ID }],
+          reservableSpots: 6,
+        },
       );
 
       expect(mockTenant.rate.findFirst).toHaveBeenCalledWith(
@@ -193,10 +221,14 @@ describe('ServicesService', () => {
         }),
       );
       expect(mockTenant.service.updateMany).toHaveBeenCalledWith({
-        where: { tenantId: 'tenant-1', code: ServiceCode.ADVANCE_RESERVATION },
+        where: {
+          tenantId: 'tenant-1',
+          code: ServiceCode.ADVANCE_RESERVATION,
+          version: 0,
+        },
         data: {
           version: { increment: 1 },
-          reservationRateId: RATE_ID,
+          reservationVehicleCategories: ['car'],
           reservableSpots: 6,
         },
       });
@@ -205,6 +237,42 @@ describe('ServicesService', () => {
         reservationRateId: RATE_ID,
         reservableSpots: 6,
       });
+    });
+
+    it('rechaza clientes antiguos y versiones concurrentes antes de modificar asociaciones', async () => {
+      for (const data of [
+        { reservationRateId: RATE_ID },
+        { reservationVehicleCategories: ['car'] },
+        {
+          expectedVersion: 99,
+          reservationCategoryRates: [{ category: 'car', rateId: RATE_ID }],
+        },
+      ]) {
+        // eslint-disable-next-line @typescript-eslint/await-thenable
+        await expect(
+          service.updateService(ServiceCode.ADVANCE_RESERVATION, data),
+        ).rejects.toMatchObject({ status: HttpStatus.CONFLICT });
+      }
+      expect(mockTx.reservationCategoryRate.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('permite la misma tarifa en dos categorías y publica ambas en la misma transacción', async () => {
+      const mappings = ['car', 'suv'].map((category) => ({
+        category,
+        rateId: RATE_ID,
+      }));
+      await service.updateService(ServiceCode.ADVANCE_RESERVATION, {
+        expectedVersion: 0,
+        reservationCategoryRates: mappings,
+      });
+      expect(mockTx.reservationCategoryRate.createMany).toHaveBeenCalledWith({
+        data: mappings.map((mapping) => ({
+          ...mapping,
+          tenantId: 'tenant-1',
+          serviceCode: ServiceCode.ADVANCE_RESERVATION,
+        })),
+      });
+      expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
     });
 
     it('guarda las reglas de reserva', async () => {
@@ -216,7 +284,6 @@ describe('ServicesService', () => {
       const result = await service.updateService(
         ServiceCode.ADVANCE_RESERVATION,
         {
-          reservationVehicleCategories: ['car', 'motorcycle'],
           acceptanceMode: 'manual',
           graceMinutes: 45,
         },
@@ -226,7 +293,6 @@ describe('ServicesService', () => {
         where: { tenantId: 'tenant-1', code: ServiceCode.ADVANCE_RESERVATION },
         data: {
           version: { increment: 1 },
-          reservationVehicleCategories: ['car', 'motorcycle'],
           acceptanceMode: 'manual',
           graceMinutes: 45,
         },
@@ -321,40 +387,47 @@ describe('ServicesService', () => {
       });
     });
 
-    it('null desasocia la tarifa sin buscarla', async () => {
+    it('una lista vacía deshabilita las categorías sin buscar tarifas', async () => {
       mockTenant.service.updateMany.mockResolvedValue({ count: 1 });
       mockTenant.service.findFirstOrThrow.mockResolvedValue(
         row({ reservableSpots: 6 }),
       );
 
       await service.updateService(ServiceCode.ADVANCE_RESERVATION, {
-        reservationRateId: null,
+        expectedVersion: 0,
+        reservationCategoryRates: [],
       });
 
       expect(mockTenant.rate.findFirst).not.toHaveBeenCalled();
       expect(mockTenant.service.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: { version: { increment: 1 }, reservationRateId: null },
+          data: { version: { increment: 1 }, reservationVehicleCategories: [] },
         }),
       );
     });
 
     it('crea la fila con la configuración si no existía', async () => {
+      mockTenant.service.findFirst.mockResolvedValue(null);
       mockTenant.service.updateMany.mockResolvedValue({ count: 0 });
       mockTenant.service.create.mockResolvedValue(
         row({ reservationRateId: RATE_ID }),
       );
 
       await service.updateService(ServiceCode.ADVANCE_RESERVATION, {
-        reservationRateId: RATE_ID,
+        expectedVersion: 0,
+        reservationCategoryRates: [{ category: 'car', rateId: RATE_ID }],
       });
 
-      expect(mockTenant.service.create).toHaveBeenCalledWith({
-        data: {
-          ...row({ reservationRateId: RATE_ID }),
-          code: 'ADVANCE_RESERVATION',
-        },
-      });
+      expect(mockTenant.service.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            tenantId: 'tenant-1',
+            code: 'ADVANCE_RESERVATION',
+            version: 1,
+            reservationVehicleCategories: ['car'],
+          }) as unknown,
+        }),
+      );
     });
 
     it('rechaza una tarifa inexistente, borrada o inactiva', async () => {
@@ -363,7 +436,8 @@ describe('ServicesService', () => {
       // eslint-disable-next-line @typescript-eslint/await-thenable
       await expect(
         service.updateService(ServiceCode.ADVANCE_RESERVATION, {
-          reservationRateId: RATE_ID,
+          expectedVersion: 0,
+          reservationCategoryRates: [{ category: 'car', rateId: RATE_ID }],
         }),
       ).rejects.toMatchObject({
         status: HttpStatus.BAD_REQUEST,
@@ -389,7 +463,7 @@ describe('ServicesService', () => {
       expect(mockTenant.service.updateMany).not.toHaveBeenCalled();
     });
 
-    it('acepta un cupo igual a la capacidad, o cualquiera sin capacidad declarada', async () => {
+    it('acepta un cupo igual a la capacidad pero exige capacidad declarada', async () => {
       mockTenant.service.updateMany.mockResolvedValue({ count: 1 });
       mockTenant.service.findFirstOrThrow.mockResolvedValue(
         row({ reservableSpots: 20 }),
@@ -399,10 +473,13 @@ describe('ServicesService', () => {
       });
 
       mockPrisma.tenant.findUnique.mockResolvedValue({ settings: {} });
-      await service.updateService(ServiceCode.ADVANCE_RESERVATION, {
-        reservableSpots: 50,
-      });
-      expect(mockTenant.service.updateMany).toHaveBeenCalledTimes(2);
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await expect(
+        service.updateService(ServiceCode.ADVANCE_RESERVATION, {
+          reservableSpots: 50,
+        }),
+      ).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST });
+      expect(mockTenant.service.updateMany).toHaveBeenCalledTimes(1);
     });
 
     it('rechaza un código desconocido', async () => {
@@ -457,8 +534,8 @@ describe('ServicesService', () => {
           ServiceCode.ADVANCE_RESERVATION,
           {
             enabled: true,
-            reservationRateId: RATE_ID,
-            reservationVehicleCategories: ['car'],
+            expectedVersion: 0,
+            reservationCategoryRates: [{ category: 'car', rateId: RATE_ID }],
           },
         );
 

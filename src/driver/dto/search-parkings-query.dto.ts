@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
+import { ParkingCategoryQueryDto } from './parking-category-query.dto';
 import {
   IsLatitude,
   IsLongitude,
@@ -12,7 +13,7 @@ import {
 export const SEARCH_MIN_LENGTH = 2;
 export const SEARCH_MAX_RESULTS = 20;
 
-export class SearchParkingsQueryDto {
+export class SearchParkingsQueryDto extends ParkingCategoryQueryDto {
   @ApiProperty({
     example: 'once',
     minLength: SEARCH_MIN_LENGTH,

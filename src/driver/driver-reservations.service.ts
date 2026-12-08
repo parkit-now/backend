@@ -106,39 +106,52 @@ export class DriverReservationsService {
     const existing = await this.findWithParking(dto.id);
     if (existing) return this.replay(existing, user, dto, returnUrl, now);
 
-    // La patente tiene que ser de un vehículo del conductor (SCRUM-285): es
-    // la que la playa va a usar para reconocer la reserva en el ingreso.
-    const vehicleCategory = await this.driverVehicles.findOwnedCategory(
-      user,
-      dto.vehiclePlate,
-    );
-    if (!vehicleCategory) {
+    if (dto.pricingVersion !== 2) {
       throw new FormattedException(
         'Unprocessable Entity',
         HttpStatus.UNPROCESSABLE_ENTITY,
-        'The plate is not one of your vehicles.',
+        'Update the app to use vehicle category pricing.',
         RESERVATIONS_PATH,
-        ErrorCodes.RESERVATION_VEHICLE_NOT_FOUND,
+        ErrorCodes.RESERVATION_CLIENT_OUTDATED,
       );
     }
 
     // Recotiza en el servidor: valida ventana, horario, tipo de vehículo,
     // reservas habilitadas y tarifa de reservas. Nunca se confía en el total
     // que calculó el cliente.
-    const { quote, reservableSpots, policy } =
-      await this.driverService.quoteForReservation(
-        dto.parkingId,
-        { entryAt: dto.entryAt, exitAt: dto.exitAt },
-        now,
-        vehicleCategory,
-      );
-    const entryAt = new Date(quote.entryAt);
-    const exitAt = new Date(quote.exitAt);
     const holdExpiresAt = new Date(now.getTime() + HOLD_MINUTES * 60_000);
 
     let created: ReservationWithParking;
     try {
       created = await this.prisma.$transaction(async (tx) => {
+        // La patente tiene que ser de un vehículo del conductor (SCRUM-285): es
+        // la que la playa va a usar para reconocer la reserva en el ingreso.
+        const vehicleCategory = await this.driverVehicles.findOwnedCategory(
+          user,
+          dto.vehiclePlate,
+          dto.parkingId,
+          tx,
+        );
+        if (!vehicleCategory) {
+          throw new FormattedException(
+            'Unprocessable Entity',
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'The plate is not one of your vehicles.',
+            RESERVATIONS_PATH,
+            ErrorCodes.RESERVATION_VEHICLE_NOT_FOUND,
+          );
+        }
+
+        const { quote, reservableSpots, policy } =
+          await this.driverService.quoteForReservation(
+            dto.parkingId,
+            { entryAt: dto.entryAt, exitAt: dto.exitAt },
+            now,
+            vehicleCategory,
+            tx,
+          );
+        const entryAt = new Date(quote.entryAt);
+        const exitAt = new Date(quote.exitAt);
         // Un lock por playa serializa las reservas concurrentes: sin esto, dos
         // pedidos simultáneos pueden llevarse la última plaza reservable.
         const room = await lockAndCheckCapacity(

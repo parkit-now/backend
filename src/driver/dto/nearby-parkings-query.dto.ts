@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
+import { ParkingCategoryQueryDto } from './parking-category-query.dto';
 import {
   IsInt,
   IsLatitude,
@@ -11,7 +12,7 @@ import {
 
 export const DEFAULT_RADIUS_METERS = 5000;
 
-export class NearbyParkingsQueryDto {
+export class NearbyParkingsQueryDto extends ParkingCategoryQueryDto {
   @ApiProperty({ example: -34.6037, description: 'Latitud del centro.' })
   @Type(() => Number)
   @IsLatitude()

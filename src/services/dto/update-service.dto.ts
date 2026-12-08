@@ -1,4 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import { ValidateNested, ArrayMaxSize } from 'class-validator';
+import { ReservationCategoryRateInputDto } from './reservation-category-rate.dto';
 import {
   ArrayUnique,
   IsArray,
@@ -15,6 +18,23 @@ import { RESERVABLE_VEHICLE_CATEGORY_API_PROPERTY } from '../../vehicle-categori
 import { RESERVABLE_VEHICLE_CATEGORIES } from '../../vehicle-categories/vehicle-categories';
 
 export class UpdateServiceDto {
+  @ApiPropertyOptional({
+    minimum: 0,
+    description: 'Required when publishing reservation category rates.',
+  })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  expectedVersion?: number;
+
+  @ApiPropertyOptional({ type: [ReservationCategoryRateInputDto] })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(5)
+  @ArrayUnique((item: ReservationCategoryRateInputDto) => item?.category)
+  @ValidateNested({ each: true })
+  @Type(() => ReservationCategoryRateInputDto)
+  reservationCategoryRates?: ReservationCategoryRateInputDto[];
   @ApiPropertyOptional({
     description: 'Whether the amenity is offered by the tenant.',
   })

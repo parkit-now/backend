@@ -43,14 +43,14 @@ describe('computeReservationReadiness', () => {
     );
   });
 
-  it('sin capacidad declarada acepta cualquier cupo positivo', () => {
+  it('sin capacidad declarada no acepta reservas', () => {
     expect(
       computeReservationReadiness({
         ...READY,
         capacityTotal: 0,
         reservableSpots: 500,
       }).ready,
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it('marca rate cuando la tarifa no sirve', () => {

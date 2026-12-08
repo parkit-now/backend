@@ -22,6 +22,7 @@ const client = {
   },
   reservation: { findMany: jest.fn() },
   vehicleCatalogDefault: { findMany: jest.fn(), findFirst: jest.fn() },
+  vehicle: { findFirst: jest.fn() },
 };
 
 // La transacción corre el callback con el mismo doble: lo que importa es QUÉ
@@ -393,6 +394,65 @@ describe('DriverVehiclesService', () => {
         where: { userId_plate: { userId: USER.id, plate: 'AB123CD' } },
       }),
     );
+  });
+
+  it('resuelve el mismo modelo según el catálogo de cada estacionamiento', async () => {
+    const own = { brand: 'Toyota', model: 'Corolla Cross', category: 'car' };
+    client.driverVehicle.findUnique.mockResolvedValue(own);
+    client.vehicle.findFirst.mockImplementation(
+      ({ where }: { where: { tenantId: string } }) =>
+        Promise.resolve({
+          type: { category: where.tenantId === 'a' ? 'suv' : 'car' },
+        }),
+    );
+    expect(await service.findOwnedCategory(USER, 'AB123CD', 'a')).toBe('suv');
+    expect(await service.findOwnedCategory(USER, 'AB123CD', 'b')).toBe('car');
+    expect(client.vehicle.findFirst).toHaveBeenCalledWith({
+      where: {
+        tenantId: 'a',
+        deletedAt: null,
+        brand: { equals: 'Toyota', mode: 'insensitive' },
+        model: { equals: 'Corolla Cross', mode: 'insensitive' },
+        type: { deletedAt: null },
+      },
+      select: { type: { select: { category: true } } },
+    });
+  });
+
+  it('rechaza elegir un vehículo de otra cuenta', async () => {
+    client.driverVehicle.findFirst.mockResolvedValue(null);
+    await expectFailure(
+      service.findOwnedForDiscovery(USER, VEHICLE_ID),
+      HttpStatus.NOT_FOUND,
+      'DRIVER_VEHICLE_NOT_FOUND',
+    );
+    expect(client.driverVehicle.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: VEHICLE_ID, userId: USER.id },
+      }),
+    );
+  });
+
+  it('exige un modelo clasificado por la playa para reservar y no usa el tipo del perfil', async () => {
+    client.driverVehicle.findUnique.mockResolvedValue(
+      vehicle({ category: 'car' }),
+    );
+    client.vehicle.findFirst.mockResolvedValue(null);
+    await expectFailure(
+      service.findOwnedCategory(USER, 'AB123CD', 'a'),
+      HttpStatus.UNPROCESSABLE_ENTITY,
+      'RESERVATION_VEHICLE_MODEL_NOT_CLASSIFIED',
+    );
+  });
+
+  it('no adivina la categoría si faltan marca o modelo', async () => {
+    expect(
+      await service.resolveParkingCategory('a', {
+        brand: 'Toyota',
+        model: null,
+      }),
+    ).toBeNull();
+    expect(client.vehicle.findFirst).not.toHaveBeenCalled();
   });
 
   it('findOwnedCategory devuelve null si la patente no es del conductor', async () => {

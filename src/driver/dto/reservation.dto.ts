@@ -3,6 +3,7 @@ import { Transform } from 'class-transformer';
 import { ReservationStatus } from '@prisma/client';
 import {
   IsDateString,
+  IsInt,
   IsOptional,
   IsString,
   IsUUID,
@@ -14,6 +15,14 @@ import { VEHICLE_CATEGORY_API_PROPERTY } from '../../vehicle-categories/dto/vehi
 import { type VehicleCategory } from '../../vehicle-categories/vehicle-categories';
 
 export class CreateReservationDto {
+  @ApiProperty({
+    required: false,
+    description:
+      'Category-based pricing contract. New reservations require version 2.',
+  })
+  @IsOptional()
+  @IsInt()
+  pricingVersion?: number;
   @ApiProperty({
     format: 'uuid',
     description:

@@ -14,6 +14,39 @@ async function failures(
   );
 }
 
+describe('UpdateServiceDto.reservationCategoryRates', () => {
+  const rateId = '00000000-0000-4000-8000-000000000001';
+  it('requires a rate for every category and rejects null, duplicates and invalid categories', async () => {
+    for (const reservationCategoryRates of [
+      null,
+      [null],
+      [{ category: 'car' }],
+      [{ category: 'truck', rateId }],
+      [
+        { category: 'car', rateId },
+        { category: 'car', rateId },
+      ],
+    ]) {
+      expect(
+        await validate(
+          plainToInstance(UpdateServiceDto, { reservationCategoryRates }),
+        ),
+      ).not.toEqual([]);
+    }
+    expect(
+      await validate(
+        plainToInstance(UpdateServiceDto, {
+          expectedVersion: 1,
+          reservationCategoryRates: [
+            { category: 'car', rateId },
+            { category: 'suv', rateId },
+          ],
+        }),
+      ),
+    ).toEqual([]);
+  });
+});
+
 describe('UpdateServiceDto.reservationVehicleCategories', () => {
   it('acepta las cinco categorías reservables', async () => {
     expect(

@@ -27,6 +27,7 @@ model Rate {
   entries Entry[]
   // Servicio de reservas que la usa para cobrarlas (services.reservation_rate_id).
   reservationServices Service[]
+  reservationCategoryRates ReservationCategoryRate[]
 
   tenantId String @map("tenant_id") @db.Uuid
   tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)

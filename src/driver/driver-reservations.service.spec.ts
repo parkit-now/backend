@@ -53,6 +53,7 @@ const input = {
   entryAt: ar('2026-09-28T10:00:00').toISOString(),
   exitAt: ar('2026-09-28T12:00:00').toISOString(),
   returnUrl: 'parkit://reservas',
+  pricingVersion: 2,
 };
 
 const baseRow = () => ({
@@ -152,6 +153,16 @@ describe('DriverReservationsService', () => {
   });
 
   describe('create', () => {
+    it('exige actualizar el contrato para nuevas reservas sin llamar al proveedor', async () => {
+      await expectFailure(
+        service.create(USER, { ...input, pricingVersion: undefined }, NOW),
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'RESERVATION_CLIENT_OUTDATED',
+      );
+      expect(tx.reservation.create).not.toHaveBeenCalled();
+      expect(gateway.checkouts).toHaveLength(0);
+    });
+
     it('recotiza en el servidor y guarda los snapshots', async () => {
       const result = await service.create(USER, input, NOW);
 
@@ -160,6 +171,7 @@ describe('DriverReservationsService', () => {
         { entryAt: input.entryAt, exitAt: input.exitAt },
         NOW,
         'car',
+        tx,
       );
       const [args] = tx.reservation.create.mock.calls[0] as [
         { data: Record<string, unknown> },
@@ -235,6 +247,8 @@ describe('DriverReservationsService', () => {
       expect(driverVehicles.findOwnedCategory).toHaveBeenCalledWith(
         USER,
         'AB123CD',
+        PARKING,
+        tx,
       );
       expect(driverService.quoteForReservation).not.toHaveBeenCalled();
     });

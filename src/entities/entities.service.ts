@@ -173,6 +173,22 @@ export class EntitiesService {
     // the current value instead of resetting the lot to zero.
     if (dto.capacity !== undefined) {
       const current = readCapacity(tenant.settings);
+      const reservationService = await this.prisma.service.findFirst({
+        where: { tenantId, code: 'ADVANCE_RESERVATION' },
+        select: { reservableSpots: true },
+      });
+      if (
+        (dto.capacity.total ?? current.total) <
+        (reservationService?.reservableSpots ?? 0)
+      ) {
+        throw new FormattedException(
+          'Bad Request',
+          HttpStatus.BAD_REQUEST,
+          'Reduce the reservation quota first.',
+          '/tenants/:tenantId',
+          ErrorCodes.SERVICE_RESERVABLE_SPOTS_EXCEED_CAPACITY,
+        );
+      }
       nextSettings = withCapacity(nextSettings as Prisma.JsonValue, {
         total: dto.capacity.total ?? current.total,
       });
