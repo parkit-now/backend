@@ -68,7 +68,8 @@ export class CreateClientDto {
   phone?: string | null;
 
   @ApiPropertyOptional({
-    description: 'Confirm moving plates belonging to other clients.',
+    description:
+      'Move the plates away from the other clients that have them. Without it, a plate shared by several clients stays shared (e.g. a car used by a couple). Kept for desktops released before plates could be shared.',
   })
   @IsOptional()
   @IsBoolean()
@@ -87,10 +88,23 @@ export class UpdateClientDto extends PartialType(
   { skipNullProperties: false },
 ) {}
 
+export class ClientPlateLinkDto {
+  @ApiProperty({ example: 'IAG574' }) plate: string;
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    format: 'date-time',
+    description:
+      'Last invoice issued to this client for this plate. The most recent client of a plate is the default invoice receiver.',
+  })
+  lastInvoicedAt: string | null;
+}
+
 export class ClientDto {
   @ApiProperty({ format: 'uuid' }) id: string;
   @ApiProperty({ format: 'uuid' }) tenantId: string;
   @ApiProperty({ type: [String] }) plates: string[];
+  @ApiProperty({ type: [ClientPlateLinkDto] }) plateLinks: ClientPlateLinkDto[];
   @ApiProperty({ type: String, nullable: true }) cuit: string | null;
   @ApiProperty({ type: String, nullable: true }) name: string | null;
   @ApiProperty({ type: String, nullable: true }) email: string | null;

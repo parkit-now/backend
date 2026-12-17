@@ -20,13 +20,17 @@ type Transaction = Pick<
 >;
 
 function toDto(row: ClientWithPlates): ClientDto {
+  const links = row.plates
+    .filter((plate) => !plate.deletedAt)
+    .sort((a, b) => a.plate.localeCompare(b.plate));
   return {
     id: row.id,
     tenantId: row.tenantId,
-    plates: row.plates
-      .filter((plate) => !plate.deletedAt)
-      .map((plate) => plate.plate)
-      .sort(),
+    plates: links.map((link) => link.plate),
+    plateLinks: links.map((link) => ({
+      plate: link.plate,
+      lastInvoicedAt: link.lastInvoicedAt?.toISOString() ?? null,
+    })),
     cuit: row.cuit,
     name: row.name,
     email: row.email,
@@ -110,6 +114,14 @@ export class ClientsService {
     };
   }
 
+  /**
+   * Deja al cliente con exactamente `plates`. Una patente puede tener varios
+   * clientes (un auto compartido): si otro cliente ya la tiene, la comparten.
+   *
+   * `move` es el comportamiento anterior, cuando una patente tenía un solo
+   * cliente: se la saca a los demás y borra a los que quedan sin patentes. Lo
+   * siguen mandando los desktops publicados antes de poder compartir.
+   */
   private async assignPlates(
     tx: Transaction,
     tenantId: string,
@@ -117,16 +129,13 @@ export class ClientsService {
     plates: string[],
     move: boolean,
   ) {
-    const existing = await tx.clientPlate.findMany({
-      where: { tenantId, plate: { in: plates }, deletedAt: null },
-    });
-    const taken = existing.filter((row) => row.clientId !== clientId);
-    if (taken.length && !move) {
-      this.error(
-        HttpStatus.CONFLICT,
-        `Plate already belongs to another client: ${taken.map((row) => row.plate).join(', ')}.`,
-      );
-    }
+    const taken = move
+      ? (
+          await tx.clientPlate.findMany({
+            where: { tenantId, plate: { in: plates }, deletedAt: null },
+          })
+        ).filter((row) => row.clientId !== clientId)
+      : [];
     for (const row of taken) {
       await tx.clientPlate.updateMany({
         where: { id: row.id, tenantId, deletedAt: null },
@@ -174,7 +183,7 @@ export class ClientsService {
     ) {
       this.error(
         HttpStatus.CONFLICT,
-        'A client with this CUIT or plate already exists.',
+        'A client with this CUIT already exists.',
       );
     }
     throw error;
