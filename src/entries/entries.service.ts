@@ -1215,7 +1215,40 @@ export class EntriesService {
       const onlyAllowedClosedFields = Object.entries(data).every(
         ([key, value]) => value === undefined || allowedClosedFields.has(key),
       );
-      if (current.cashSession?.closedAt && !onlyAllowedClosedFields) {
+      // Las cajas que esta corrección tocaría: la de la estadía Y la de cada
+      // cobro vivo.
+      //
+      // NO ALCANZA CON MIRAR `current.cashSession`. Una estadía que cruzó un
+      // cierre sin caja siguiente queda con `cashSessionId: null` (ver
+      // `cash-sessions.service.ts`, rama `!openNextSession`), y entonces esta
+      // guarda no se evaluaba: dejaba editar el monto de un cobro que vive en
+      // una caja ya cerrada. El auto entra un día y se cobra al otro; la plata
+      // es de la caja que la cobró, no de la que lo vio entrar.
+      //
+      // Mismo criterio que el borrado de una estadía, que junta
+      // `paymentSessionIds` de las transacciones además de la de la entry.
+      const livePayments = current.paymentTransactions.filter(
+        (payment) => payment.deletedAt === null,
+      );
+      const touchedSessionIds = [
+        ...new Set(
+          [
+            current.cashSessionId,
+            ...livePayments.map((payment) => payment.cashSessionId),
+          ].filter((id): id is string => id !== null),
+        ),
+      ];
+      const closedTouched =
+        touchedSessionIds.length > 0 &&
+        (await tx.cashSession.count({
+          where: {
+            tenantId,
+            id: { in: touchedSessionIds },
+            closedAt: { not: null },
+          },
+        })) > 0;
+
+      if (closedTouched && !onlyAllowedClosedFields) {
         throw new FormattedException(
           'Conflict',
           HttpStatus.CONFLICT,
@@ -1652,12 +1685,39 @@ export class EntriesService {
             data.payments,
           );
 
+          // La plata se queda en LA CAJA QUE LA COBRÓ, no en la de la estadía.
+          //
+          // Acá decía `current.cashSessionId`, y por eso una corrección podía
+          // sacar la plata de todas las cajas: un auto que entra un día y sale
+          // al otro queda con `cashSessionId: null` (cruzó un cierre sin caja
+          // siguiente), así que el cobro recreado nacía huérfano. El original
+          // sí estaba en la caja correcta —`closeEntry` busca la caja abierta—
+          // y lo borrábamos un renglón más arriba: el arqueo de esa caja
+          // cerraba con esa plata de menos y nadie se enteraba hasta contar el
+          // efectivo.
+          //
+          // Si la corrección agrega un cobro donde no había ninguno, no hay
+          // caja que preservar: ahí vale el mismo criterio que el cierre, la
+          // caja abierta.
+          const previousSessionId =
+            livePayments.find((payment) => payment.cashSessionId !== null)
+              ?.cashSessionId ?? null;
+          const paymentsCashSessionId =
+            previousSessionId ??
+            (
+              await tx.cashSession.findFirst({
+                where: { tenantId, closedAt: null },
+                select: { id: true },
+              })
+            )?.id ??
+            null;
+
           await tx.paymentTransaction.createMany({
             data: data.payments.map((payment) => ({
               id: payment.id,
               tenantId,
               entryId,
-              cashSessionId: current.cashSessionId,
+              cashSessionId: paymentsCashSessionId,
               paymentMethodId: payment.paymentMethodId ?? null,
               paymentMethodName: payment.paymentMethodName,
               paymentMethodType: typeByLineId.get(payment.id)!,

@@ -8,6 +8,8 @@ describe('EntriesService', () => {
   let service: EntriesService;
   const TENANT = '11111111-1111-7111-8111-111111111111';
   const ENTRY = '22222222-2222-7222-8222-222222222222';
+  /** La caja abierta del momento, a la que va un cobro que no tenía ninguna. */
+  const OPEN_SESSION = '88888888-8888-7888-8888-888888888888';
   const USER = {
     id: '33333333-3333-7333-8333-333333333333',
     email: 'operator@parkit.test',
@@ -199,10 +201,32 @@ describe('EntriesService', () => {
           updateMany: jest.fn().mockResolvedValue({ count: 1 }),
           createMany: jest.fn().mockResolvedValue({ count: 1 }),
         },
+        // Lo consulta `resolvePaymentLineTypes` cuando la corrección trae
+        // cobros sin `paymentMethodType`. Vacío alcanza: cae al inferido por
+        // nombre, que es lo que estos tests no están midiendo.
+        paymentMethod: {
+          findMany: jest.fn().mockResolvedValue([]),
+        },
         invoice: {
           findFirst: jest.fn().mockResolvedValue(null),
           create: jest.fn().mockResolvedValue(undefined),
           update: jest.fn().mockResolvedValue(undefined),
+        },
+        // `count` cuenta las cajas CERRADAS entre las que toca la corrección.
+        // Se deriva del fixture para que el mock diga lo mismo que la base
+        // diría: si la estadía trae una caja cerrada, hay una cerrada.
+        // `findFirst` es la caja abierta a la que va un cobro que no tenía
+        // ninguna.
+        cashSession: {
+          count: jest
+            .fn()
+            .mockResolvedValue(
+              (current as { cashSession?: { closedAt?: Date | null } })
+                .cashSession?.closedAt
+                ? 1
+                : 0,
+            ),
+          findFirst: jest.fn().mockResolvedValue({ id: OPEN_SESSION }),
         },
         auditLog: {
           create: jest.fn().mockResolvedValue(undefined),
@@ -297,6 +321,137 @@ describe('EntriesService', () => {
         data: { metadata: { changedFields: string[] } };
       };
       expect(auditArg.data.metadata.changedFields).toEqual(['plate', 'color']);
+    });
+
+    describe('a qué caja va la plata corregida', () => {
+      /** El Corolla del reporte: entró un día, salió al otro. */
+      const CAJA_QUE_COBRO = '99999999-9999-7999-8999-999999999999';
+
+      function cruzoUnCierre(overrides: Record<string, unknown> = {}) {
+        return makeEntry({
+          // Cruzó un cierre sin caja siguiente, así que la ESTADÍA no tiene
+          // caja. La plata, en cambio, la cobró la caja del día siguiente.
+          cashSessionId: null,
+          cashSession: null,
+          ticketNumber: null,
+          paymentTransactions: [
+            {
+              id: '66666666-6666-7666-8666-666666666666',
+              paymentMethodId: '77777777-7777-7777-8777-777777777777',
+              paymentMethodName: 'Efectivo',
+              amount: 30000,
+              cashSessionId: CAJA_QUE_COBRO,
+              deletedAt: null,
+            },
+          ],
+          ...overrides,
+        });
+      }
+
+      const corregirA28000 = {
+        payments: [
+          {
+            id: '01a279cb-45be-71fb-874b-1dc401507e14',
+            paymentMethodId: '77777777-7777-7777-8777-777777777777',
+            paymentMethodName: 'Efectivo',
+            amount: 28000,
+          },
+        ],
+      };
+
+      it('el cobro corregido queda en la caja que lo cobró', async () => {
+        // El bug del reporte: acá se usaba la caja de la ESTADÍA, que es null
+        // cuando el auto cruzó un cierre. El cobro nuevo nacía huérfano y su
+        // plata desaparecía del arqueo de todas las cajas.
+        const { service: subject, tx } = makeService(cruzoUnCierre());
+
+        await subject.correctEntry(
+          ENTRY,
+          2,
+          corregirA28000,
+          USER as never,
+          { role: 'owner' } as never,
+        );
+
+        const creados = tx.paymentTransaction.createMany.mock.calls[0][0] as {
+          data: { cashSessionId: string | null; amount: number }[];
+        };
+        expect(creados.data).toHaveLength(1);
+        expect(creados.data[0].cashSessionId).toBe(CAJA_QUE_COBRO);
+      });
+
+      it('nunca deja un cobro sin caja habiendo una abierta', async () => {
+        // Red de seguridad del caso de arriba: pase lo que pase con la
+        // estadía, la plata tiene que quedar contada en alguna caja.
+        const { service: subject, tx } = makeService(
+          cruzoUnCierre({
+            paymentTransactions: [
+              {
+                id: '66666666-6666-7666-8666-666666666666',
+                paymentMethodId: '77777777-7777-7777-8777-777777777777',
+                paymentMethodName: 'Efectivo',
+                amount: 30000,
+                cashSessionId: null,
+                deletedAt: null,
+              },
+            ],
+          }),
+        );
+
+        await subject.correctEntry(
+          ENTRY,
+          2,
+          corregirA28000,
+          USER as never,
+          { role: 'owner' } as never,
+        );
+
+        const creados = tx.paymentTransaction.createMany.mock.calls[0][0] as {
+          data: { cashSessionId: string | null }[];
+        };
+        expect(creados.data[0].cashSessionId).toBe(OPEN_SESSION);
+      });
+
+      it('un cobro agregado donde no había ninguno va a la caja abierta', async () => {
+        // Mismo criterio que el cierre normal (`closeEntry`): si no hay cobro
+        // previo del que heredar la caja, la plata es de la caja que está
+        // abierta ahora.
+        const { service: subject, tx } = makeService(
+          cruzoUnCierre({ paymentTransactions: [] }),
+        );
+
+        await subject.correctEntry(
+          ENTRY,
+          2,
+          corregirA28000,
+          USER as never,
+          { role: 'owner' } as never,
+        );
+
+        const creados = tx.paymentTransaction.createMany.mock.calls[0][0] as {
+          data: { cashSessionId: string | null }[];
+        };
+        expect(creados.data[0].cashSessionId).toBe(OPEN_SESSION);
+      });
+
+      it('no se puede corregir el monto si la caja que cobró ya cerró', async () => {
+        // La estadía no tiene caja, así que la guarda vieja —que sólo miraba
+        // `current.cashSession`— dejaba pasar esta corrección.
+        const { service: subject, tx } = makeService(cruzoUnCierre());
+        tx.cashSession.count.mockResolvedValue(1);
+
+        await expectRejectDetail(
+          subject.correctEntry(
+            ENTRY,
+            2,
+            corregirA28000,
+            USER as never,
+            { role: 'owner' } as never,
+          ),
+          'closed cash session',
+        );
+        expect(tx.paymentTransaction.createMany).not.toHaveBeenCalled();
+      });
     });
 
     it('rechaza cualquier correccion de una caja cerrada', async () => {
@@ -1896,6 +2051,10 @@ describe('EntriesService', () => {
             .mockResolvedValue({ id: TYPE_ID, name: 'Autos', category: 'car' }),
         },
         paymentTransaction: { updateMany: jest.fn(), createMany: jest.fn() },
+        cashSession: {
+          count: jest.fn().mockResolvedValue(0),
+          findFirst: jest.fn().mockResolvedValue(null),
+        },
         auditLog: { create: jest.fn().mockResolvedValue(undefined) },
       };
       const subject = new EntriesService(
