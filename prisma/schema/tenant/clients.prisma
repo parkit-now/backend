@@ -26,9 +26,16 @@ model ClientPlate {
   clientId  String    @map("client_id") @db.Uuid
   client    Client    @relation(fields: [tenantId, clientId], references: [tenantId, id], onDelete: Cascade)
   plate     String    @db.VarChar(20)
+  /// Última factura emitida a este cliente por esta patente. La patente puede
+  /// tener varios clientes (autos compartidos): el más reciente es el CUIT que
+  /// se propone al facturar.
+  lastInvoicedAt DateTime? @map("last_invoiced_at") @db.Timestamptz(6)
   deletedAt DateTime? @map("deleted_at") @db.Timestamptz(6)
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@index([tenantId, clientId], map: "client_plates_tenant_client_idx")
+  // `client_plates_tenant_client_plate_uidx` (único) y
+  // `client_plates_tenant_plate_idx` son parciales (WHERE deleted_at IS NULL):
+  // viven sólo en SQL.
   @@map("client_plates")
 }

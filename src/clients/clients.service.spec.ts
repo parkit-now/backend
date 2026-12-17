@@ -132,18 +132,61 @@ describe('Clientes por patente', () => {
     expect(updateCall).toMatchObject({ data: { nameEdited: true } });
   });
 
-  it('exige confirmación al mover una patente y controla la versión', async () => {
+  it('comparte una patente que ya tiene otro cliente (auto compartido)', async () => {
     tx.client.findFirst.mockResolvedValue(row);
-    tx.clientPlate.findMany.mockResolvedValueOnce([
-      {
-        id: 'other-plate',
-        tenantId,
-        clientId: 'other',
-        plate: 'IAG574',
-        deletedAt: null,
-      },
-    ]);
-    await expectStatus(service.update(id, 2, { plates: ['IAG574'] }), 409);
+    tx.clientPlate.findMany.mockImplementation(
+      ({ where }: { where: { clientId?: string } }) =>
+        Promise.resolve(
+          where.clientId
+            ? []
+            : [
+                {
+                  id: 'other-plate',
+                  tenantId,
+                  clientId: 'other',
+                  plate: 'IAG574',
+                  deletedAt: null,
+                },
+              ],
+        ),
+    );
+    await service.update(id, 2, { plates: ['IAG574'] });
+    expect(tx.clientPlate.create).toHaveBeenCalledWith({
+      data: { tenantId, clientId: id, plate: 'IAG574' },
+    });
+    // Al otro cliente no se le toca nada: ni la patente ni la ficha.
+    expect(tx.clientPlate.updateMany).not.toHaveBeenCalled();
+    expect(tx.client.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('con movePlates (desktops viejos) le saca la patente al otro y lo borra si queda sin patentes', async () => {
+    tx.client.findFirst.mockResolvedValue(row);
+    tx.clientPlate.findMany
+      .mockResolvedValueOnce([
+        {
+          id: 'other-plate',
+          tenantId,
+          clientId: 'other',
+          plate: 'IAG574',
+          deletedAt: null,
+        },
+      ])
+      .mockResolvedValue([]);
+    await service.update(id, 2, { plates: ['IAG574'], movePlates: true });
+    expect(tx.clientPlate.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'other-plate', tenantId, deletedAt: null },
+      }),
+    );
+    expect(tx.client.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'other', tenantId, deletedAt: null },
+      }),
+    );
+  });
+
+  it('controla la versión al editar', async () => {
+    tx.client.findFirst.mockResolvedValue(row);
     tx.client.updateMany.mockResolvedValue({ count: 0 });
     await expectStatus(
       service.update(id, 1, { email: 'ian@example.com' }),
@@ -154,5 +197,27 @@ describe('Clientes por patente', () => {
         where: { id, tenantId, version: 1, deletedAt: null },
       }),
     );
+  });
+
+  it('expone la última factura de cada patente del cliente', async () => {
+    tx.client.findFirst.mockResolvedValue(row);
+    tx.client.findFirstOrThrow.mockResolvedValue({
+      ...row,
+      plates: [
+        { ...row.plates[0], lastInvoicedAt: new Date('2026-12-01T10:00:00Z') },
+        {
+          ...row.plates[0],
+          id: 'second',
+          plate: 'AB123CD',
+          lastInvoicedAt: null,
+        },
+      ],
+    });
+    const result = await service.update(id, 2, { email: 'ian@example.com' });
+    expect(result.plates).toEqual(['AB123CD', 'IAG574']);
+    expect(result.plateLinks).toEqual([
+      { plate: 'AB123CD', lastInvoicedAt: null },
+      { plate: 'IAG574', lastInvoicedAt: '2026-12-01T10:00:00.000Z' },
+    ]);
   });
 });
