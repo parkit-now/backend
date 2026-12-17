@@ -199,6 +199,13 @@ function memoryPrisma(state: {
         return Promise.resolve({ count: (data as Row[]).length });
       },
     },
+    // `correctEntry` pregunta por las cajas que toca la corrección (la de la
+    // estadía y la de cada cobro vivo). Acá no hay cajas modeladas: ninguna
+    // cerrada que bloquee, ninguna abierta a la que mandar la plata.
+    cashSession: {
+      count: () => Promise.resolve(0),
+      findFirst: () => Promise.resolve(null),
+    },
     auditLog: { create: jest.fn().mockResolvedValue(undefined) },
     $executeRaw: jest.fn().mockResolvedValue(1),
     $transaction: (fn: (tx: unknown) => Promise<unknown>) => fn(prisma),
