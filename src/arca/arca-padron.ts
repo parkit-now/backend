@@ -28,7 +28,14 @@ interface RawPersona {
   datosRegimenGeneral?: {
     impuesto?: Array<{ idImpuesto?: number }> | { idImpuesto?: number };
   };
-  errorConstancia?: unknown;
+  errorConstancia?: RawErrorConstancia;
+}
+
+interface RawErrorConstancia {
+  idPersona?: number | string;
+  apellido?: string;
+  nombre?: string;
+  error?: string[] | string;
 }
 
 /**
@@ -45,19 +52,76 @@ export function parseTaxpayer(raw: unknown): ArcaFiscalData | null {
   if (persona.errorConstancia || !persona.datosGenerales) return null;
 
   const general = persona.datosGenerales;
-  const razonSocial =
-    general.razonSocial?.trim() ||
-    [general.apellido, general.nombre]
-      .filter((part) => part?.trim())
-      .join(' ')
-      .trim() ||
-    null;
-
   return {
-    razonSocial,
+    razonSocial: nameOf(general),
     condicionIva: resolveCondicion(persona),
     domicilioFiscal: formatDomicilio(general.domicilioFiscal),
   };
+}
+
+/**
+ * Motivos por los que ARCA no emite la constancia pero la persona EXISTE y su
+ * clave está activa: se le puede facturar con su CUIT, como consumidor final.
+ * Son los que devolvió el padrón de producción para clientes reales de una
+ * playa. Es una lista de permitidos a propósito: un motivo nuevo (o "La clave
+ * se encuentra inactiva", que también apareció) bloquea, porque facturarle a
+ * un CUIT que ARCA no confirma es emitir algo que parece inventado.
+ */
+const TOLERATED_CONSTANCIA_ERRORS = [
+  // "El domicilio fiscal declarado registra estado erróneo"
+  // "La CUIT registra pendiente la constitución del domicilio fiscal electrónico…"
+  /domicilio fiscal/i,
+  // "La clave no registra Apellido y/o Nombre informados"
+  /no registra apellido y\/o nombre/i,
+];
+
+/**
+ * Como `parseTaxpayer`, pero para el RECEPTOR de una factura: además acepta a
+ * la persona sin constancia por un motivo tolerado (ver arriba), con el nombre
+ * que trae `errorConstancia` y la condición en `null`, que se factura como
+ * consumidor final. Cualquier otro `errorConstancia` → `null` (sin datos: en
+ * producción no se factura con ese CUIT).
+ *
+ * El emisor NO usa esto: para vincular la cuenta hace falta la constancia
+ * completa, porque de ahí sale la letra.
+ */
+export function parseReceiver(raw: unknown): ArcaFiscalData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const persona = raw as RawPersona;
+  const failure = persona.errorConstancia;
+  if (!failure) return parseTaxpayer(raw);
+
+  const errors = (
+    Array.isArray(failure.error) ? failure.error : [failure.error]
+  ).filter((e): e is string => typeof e === 'string' && e.trim() !== '');
+  const tolerated =
+    errors.length > 0 &&
+    errors.every((e) => TOLERATED_CONSTANCIA_ERRORS.some((re) => re.test(e)));
+  if (!tolerated) return null;
+  if (failure.idPersona == null && !persona.datosGenerales) return null;
+
+  const general = persona.datosGenerales;
+  return {
+    razonSocial: nameOf(general) ?? nameOf(failure),
+    condicionIva: general ? resolveCondicion(persona) : null,
+    domicilioFiscal: formatDomicilio(general?.domicilioFiscal),
+  };
+}
+
+function nameOf(
+  source:
+    | { razonSocial?: string; apellido?: string; nombre?: string }
+    | undefined,
+): string | null {
+  if (!source) return null;
+  return (
+    source.razonSocial?.trim() ||
+    [source.apellido, source.nombre]
+      .filter((part) => part?.trim())
+      .map((part) => part!.trim())
+      .join(' ') ||
+    null
+  );
 }
 
 function resolveCondicion(persona: RawPersona): ArcaTaxCondition | null {

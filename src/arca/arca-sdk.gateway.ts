@@ -82,7 +82,7 @@ export class ArcaSdkGateway implements ArcaGateway {
       ArcaServiceNames.WSSR_INSCRIPTION_PROOF,
     );
     return this.withTimeout(
-      arca.registerInscriptionProofService.getTaxpayerDetails(Number(cuit)),
+      fetchPersonaRaw(arca.registerInscriptionProofService, cuit),
     );
   }
 
@@ -297,6 +297,59 @@ export class ArcaSdkGateway implements ArcaGateway {
         throw new ArcaUnavailableError(errorMessage(error));
       })
       .finally(() => clearTimeout(timer));
+  }
+}
+
+interface PadronSoapClient {
+  getPersona_v2Async(args: {
+    idPersona: number;
+  }): Promise<[{ personaReturn?: unknown } | undefined, ...unknown[]]>;
+}
+
+/**
+ * La respuesta CRUDA de la constancia de inscripción (`personaReturn`), o
+ * `null` si ARCA dice que el CUIT no existe.
+ *
+ * No se usa `getTaxpayerDetails` del SDK porque devuelve `null` en dos casos
+ * que Parkit tiene que separar: el CUIT que no existe (SOAP fault "No existe
+ * persona con ese Id") y la persona que existe pero a la que ARCA no le emite
+ * la constancia (`errorConstancia`: domicilio fiscal con problemas, sin
+ * nombre cargado, clave inactiva...). Al primero no se le factura nunca; al
+ * segundo, según el motivo (ver `parseReceiver`). Comprobado contra el padrón
+ * de producción.
+ *
+ * Usa el cliente SOAP que el SDK arma (con el ticket ya inyectado). No es API
+ * pública: por eso `@arcasdk/core` va con versión exacta en el package.json,
+ * y si cambia, esto falla como ARCA caída (la factura queda para reintentar),
+ * nunca como "no existe".
+ */
+export async function fetchPersonaRaw(
+  service: unknown,
+  cuit: string,
+): Promise<unknown> {
+  const repository = (
+    service as { repository?: { getClient?: () => Promise<PadronSoapClient> } }
+  ).repository;
+  if (typeof repository?.getClient !== 'function') {
+    throw new ArcaUnavailableError(
+      'El SDK de ARCA no expone el cliente del padrón.',
+    );
+  }
+  const client = await repository.getClient();
+  try {
+    const [output] = await client.getPersona_v2Async({
+      idPersona: Number(cuit),
+    });
+    const persona = output?.personaReturn;
+    if (!persona || typeof persona !== 'object') {
+      throw new ArcaUnavailableError(
+        'ARCA devolvió la constancia de inscripción vacía.',
+      );
+    }
+    return persona;
+  } catch (error) {
+    if (/no existe persona/i.test(errorMessage(error))) return null;
+    throw error;
   }
 }
 

@@ -402,7 +402,8 @@ export const ErrorCodes = {
   INVOICE_NOT_INVOICEABLE: 'INVOICE_NOT_INVOICEABLE',
   // El medio de pago de la estadia tiene la facturacion desactivada.
   INVOICE_MODE_DISABLED: 'INVOICE_MODE_DISABLED',
-  // Receptor con CUIT: el padron no tiene datos de ese CUIT (produccion).
+  // Receptor con CUIT: ARCA dice que no existe, o no emite la constancia por un
+  // motivo que no se tolera (clave inactiva, motivo desconocido). Produccion.
   INVOICE_RECEIVER_NOT_FOUND: 'INVOICE_RECEIVER_NOT_FOUND',
   // DEPRECADO desde la Etapa 5: un receptor que no recibe A sale B
   // identificada. Queda porque hay facturas viejas con este codigo guardado.

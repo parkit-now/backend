@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
-import { parseTaxpayer } from './arca-padron';
+import { parseReceiver } from './arca-padron';
 import {
   condicionIvaReceptorFor,
   type PadronReceiver,
@@ -58,7 +58,7 @@ export class InvoiceReceiversService {
       };
     }
 
-    const fiscal = parseTaxpayer(await fetchTaxpayer());
+    const fiscal = parseReceiver(await fetchTaxpayer());
     const padron: PadronReceiver = fiscal
       ? {
           razonSocial: fiscal.razonSocial,

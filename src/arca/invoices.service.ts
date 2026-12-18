@@ -74,7 +74,7 @@ const DEFAULT_MESSAGES: Partial<Record<ErrorCode, string>> = {
   ARCA_ACCOUNT_UNAVAILABLE:
     'La cuenta elegida ya no está disponible. La factura queda pendiente con su emisor original.',
   INVOICE_RECEIVER_NOT_FOUND:
-    'ARCA no tiene datos de ese CUIT: emitila a consumidor final.',
+    'ARCA no encuentra ese CUIT o no está activo: revisalo o emitila a consumidor final.',
 };
 
 /** Campos del receptor que se guardan en la factura antes de emitir. */
