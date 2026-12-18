@@ -81,7 +81,8 @@ model Entry {
   cashSession CashSession? @relation(fields: [cashSessionId], references: [id], onDelete: SetNull)
 
   paymentTransactions PaymentTransaction[]
-  invoice             Invoice?
+  /// La viva (`voidedAt: null`) y las anuladas.
+  invoices            Invoice[]
   lprDetectionEvents  LprDetectionEvent[]
   // Intentos de cobro con QR de Mercado Pago (global/payment-intents.prisma).
   // Es una lista, pero a lo sumo UNO puede estar vivo a la vez: lo garantiza el

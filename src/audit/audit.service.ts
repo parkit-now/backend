@@ -67,6 +67,10 @@ export const AuditActions = {
   // estaba vencido: la factura quedó pendiente. `warn`: es plata cobrada sin
   // comprobante, y el dueño tiene que renovar el certificado.
   INVOICE_CERT_EXPIRED: 'invoice.cert_expired',
+  // El dueño anuló una factura emitida porque hizo la nota de crédito en ARCA,
+  // fuera de Parkit. `warn`: es excepcional y deja la estadía sin factura
+  // hasta que se registre o emita la nueva. La metadata guarda la factura.
+  INVOICE_VOIDED: 'invoice.voided',
   // Renovación exitosa del par de tokens (`MpTokenService`). Es `info`: no hay
   // nada que hacer, pero deja el rastro de cuándo rotaron los tokens, que es lo
   // primero que se mira cuando una playa deja de cobrar.

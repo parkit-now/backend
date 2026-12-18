@@ -515,7 +515,7 @@ describe('EntriesService', () => {
         },
       });
       expect(tx.invoice.findFirst).toHaveBeenCalledWith({
-        where: { tenantId: TENANT, entryId: ENTRY },
+        where: { tenantId: TENANT, entryId: ENTRY, voidedAt: null },
       });
       const auditArg = tx.auditLog.create.mock.calls[0][0] as {
         data: {

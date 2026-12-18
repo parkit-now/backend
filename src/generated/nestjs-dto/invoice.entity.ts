@@ -10,7 +10,9 @@ import {ArcaRequestEntity} from './arca-request.entity'
 export class InvoiceEntity {
   id: string ;
 @ApiProperty({
-  description: `UNIQUE: nunca dos facturas para la misma estadía.`,
+  description: `Una sola factura viva por estadía: \'invoices_entry_live_uidx\' es único
+parcial (\'WHERE voided_at IS NULL\') y vive sólo en SQL. Las anuladas
+quedan como historial.`,
 })
 entryId: string ;
 entry?: EntryEntity ;
@@ -120,6 +122,14 @@ emisorIibb: string  | null;
   format: `date-time`,
 })
 emisorInicioActividad: Date  | null;
+@ApiProperty({
+  type: `string`,
+  format: `date-time`,
+})
+voidedAt: Date  | null;
+voidedByUserId: string  | null;
+voidReason: string  | null;
+creditNoteNumber: string  | null;
 issuedByUserId: string  | null;
 @ApiProperty({
   type: `string`,

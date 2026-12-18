@@ -22,7 +22,7 @@ function setup(overrides: Record<string, unknown> = {}) {
     cashSession: { id: SESSION, closedAt: null },
     reservationId: null,
     manuallyInvoiced: false,
-    invoice: null,
+    invoices: [],
     paymentTransactions: [],
     ...overrides,
   };
@@ -165,10 +165,14 @@ describe('EntriesService.deleteEntry', () => {
   it('bloquea reservas, facturas y cobros QR', async () => {
     await expectRejected(setup({ reservationId: 'reservation-1' }).remove());
     await expectRejected(setup({ manuallyInvoiced: true }).remove());
-    await expectRejected(setup({ invoice: { status: 'issued' } }).remove());
-    await expectRejected(setup({ invoice: { status: 'issuing' } }).remove());
+    await expectRejected(setup({ invoices: [{ status: 'issued' }] }).remove());
+    await expectRejected(setup({ invoices: [{ status: 'issuing' }] }).remove());
     await expectRejected(
-      setup({ invoice: { status: 'error', cbteNro: 8 } }).remove(),
+      setup({ invoices: [{ status: 'error', cbteNro: 8 }] }).remove(),
+    );
+    // Una anulada existe en ARCA: borrar la estadía se la llevaría.
+    await expectRejected(
+      setup({ invoices: [{ status: 'voided', cbteNro: 8 }] }).remove(),
     );
     await expectRejected(
       setup({
@@ -185,7 +189,7 @@ describe('EntriesService.deleteEntry', () => {
   it('permite facturas pendientes o con error sin número de comprobante', async () => {
     for (const status of ['pending', 'error', 'not_required']) {
       const result = await setup({
-        invoice: { status, cbteNro: null },
+        invoices: [{ status, cbteNro: null }],
       }).remove();
       expect(result.entry).toBeDefined();
     }
