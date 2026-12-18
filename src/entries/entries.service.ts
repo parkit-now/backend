@@ -773,7 +773,7 @@ export class EntriesService {
         include: {
           cashSession: true,
           paymentTransactions: true,
-          invoice: true,
+          invoices: true,
         },
       });
       if (!current) {
@@ -803,12 +803,17 @@ export class EntriesService {
           'Stay is linked to a reservation.',
         );
       }
-      const invoice = current.invoice;
+      // También las anuladas: existen en ARCA, y borrar la estadía se las
+      // llevaría en cascada.
       if (
         current.manuallyInvoiced ||
-        invoice?.status === 'issued' ||
-        invoice?.status === 'issuing' ||
-        invoice?.cbteNro != null
+        current.invoices.some(
+          (invoice) =>
+            invoice.status === 'issued' ||
+            invoice.status === 'issuing' ||
+            invoice.status === 'voided' ||
+            invoice.cbteNro != null,
+        )
       ) {
         throw conflict(
           ErrorCodes.ENTRY_DELETE_INVOICED,
@@ -1376,7 +1381,7 @@ export class EntriesService {
           );
         }
         const invoice = await tx.invoice.findFirst({
-          where: { tenantId, entryId },
+          where: { tenantId, entryId, voidedAt: null },
         });
         invoiceReminderBefore = invoice?.status === 'pending';
         invoiceReminderChanged = invoiceReminderBefore !== data.invoicePending;

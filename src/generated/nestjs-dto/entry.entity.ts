@@ -117,7 +117,10 @@ whitelist?: WhitelistEntity  | null;
 rate?: RateEntity  | null;
 cashSession?: CashSessionEntity  | null;
 paymentTransactions?: PaymentTransactionEntity[] ;
-invoice?: InvoiceEntity  | null;
+@ApiProperty({
+  description: `La viva (\'voidedAt: null\') y las anuladas.`,
+})
+invoices?: InvoiceEntity[] ;
 lprDetectionEvents?: LprDetectionEventEntity[] ;
 paymentIntents?: PaymentIntentEntity[] ;
 tenantId: string ;

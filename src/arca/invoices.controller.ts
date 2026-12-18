@@ -12,7 +12,7 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import type { User } from '@prisma/client';
+import type { User, UserMembership } from '@prisma/client';
 import {
   ApiBearerAuth,
   ApiOkResponse,
@@ -22,6 +22,7 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { CurrentMembership } from '../auth/decorators/entity-role.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { TenantMembershipGuard } from '../auth/guards/tenant-membership.guard';
 import { TenantInterceptor } from '../database/tenant.interceptor';
@@ -35,6 +36,8 @@ import { InvoiceChangesQueryDto } from './dto/invoice-changes-query.dto';
 import { InvoiceChangesResponseDto } from './dto/invoice-changes-response.dto';
 import { InvoiceSummaryDto } from './dto/invoice-summary.dto';
 import { InvoicePreviewDto } from './dto/invoice-preview.dto';
+import { InvoiceDto } from './dto/invoice.dto';
+import { VoidInvoiceDto } from './dto/void-invoice.dto';
 import {
   InvoiceReceiverDto,
   InvoiceReceiversQueryDto,
@@ -200,6 +203,29 @@ export class InvoicesController {
     @Param('invoiceId', ParseUUIDPipe) invoiceId: string,
   ): Promise<InvoiceDocumentDto> {
     return this.invoiceDocumentService.get(invoiceId);
+  }
+
+  @Post('invoices/:invoiceId/void')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Anular una factura emitida (nota de crédito hecha fuera de Parkit)',
+    description:
+      'Solo el dueño. NO anula nada en ARCA: registra que ya se hizo la nota ' +
+      'de crédito y libera la estadía para registrar o emitir la factura ' +
+      'nueva. La factura queda `voided` con su número, la nota de crédito y ' +
+      'el motivo, y se audita. Conflictos: CONFLICT (versión), ' +
+      'INVOICE_NOT_VOIDABLE (no está emitida). 403 FORBIDDEN para operadores.',
+  })
+  @ApiOkResponse({ type: InvoiceDto })
+  @ApiParam({ name: 'tenantId', description: 'Parking lot tenant ID' })
+  async voidInvoice(
+    @Param('invoiceId', ParseUUIDPipe) invoiceId: string,
+    @Body() dto: VoidInvoiceDto,
+    @CurrentUser() user: User,
+    @CurrentMembership() membership: UserMembership | null | undefined,
+  ): Promise<InvoiceDto> {
+    return this.invoicesService.voidInvoice(invoiceId, dto, user, membership);
   }
 
   @Get('invoices/changes')

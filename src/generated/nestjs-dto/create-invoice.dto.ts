@@ -12,7 +12,7 @@ export class CreateInvoiceDto {
   enum: InvoiceStatus,
 })
 @IsNotEmpty()
-@IsIn(["not_required","pending","issuing","issued","error"])
+@IsIn(["not_required","pending","issuing","issued","error","voided"])
 status: InvoiceStatus;
 @IsOptional()
 @IsString()
@@ -164,6 +164,22 @@ emisorIibb?: string;
 @IsOptional()
 @IsRFC3339()
 emisorInicioActividad?: Date;
+@ApiProperty({
+  type: `string`,
+  format: `date-time`,
+})
+@IsOptional()
+@IsRFC3339()
+voidedAt?: Date;
+@IsOptional()
+@IsString()
+voidedByUserId?: string;
+@IsOptional()
+@IsString()
+voidReason?: string;
+@IsOptional()
+@IsString()
+creditNoteNumber?: string;
 @IsOptional()
 @IsString()
 issuedByUserId?: string;

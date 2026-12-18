@@ -9,6 +9,8 @@ enum InvoiceStatus {
   issuing
   issued
   error
+  /// Anulada: se hizo una nota de crédito fuera de Parkit. Conserva su número.
+  voided
 
   @@map("invoice_status")
 }
@@ -16,8 +18,10 @@ enum InvoiceStatus {
 model Invoice {
   id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
 
-  /// UNIQUE: nunca dos facturas para la misma estadía.
-  entryId String @unique @map("entry_id") @db.Uuid
+  /// Una sola factura viva por estadía: `invoices_entry_live_uidx` es único
+  /// parcial (`WHERE voided_at IS NULL`) y vive sólo en SQL. Las anuladas
+  /// quedan como historial.
+  entryId String @map("entry_id") @db.Uuid
   entry   Entry  @relation(fields: [entryId], references: [id], onDelete: Cascade)
 
   arcaAccountId String? @map("arca_account_id") @db.Uuid
@@ -60,6 +64,13 @@ model Invoice {
   emisorIibb            String?           @map("emisor_iibb") @db.VarChar(30)
   emisorInicioActividad DateTime?         @map("emisor_inicio_actividad") @db.Date
 
+  // Anulación (`status = voided`), por una nota de crédito hecha fuera de
+  // Parkit. Migración 20261218120000_invoices_void.sql.
+  voidedAt         DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidedByUserId   String?   @map("voided_by_user_id") @db.Uuid
+  voidReason       String?   @map("void_reason")
+  creditNoteNumber String?   @map("credit_note_number") @db.VarChar(40)
+
   issuedByUserId String?   @map("issued_by_user_id") @db.Uuid
   issuedAt       DateTime? @map("issued_at") @db.Timestamptz(6)
   createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -78,5 +89,6 @@ model Invoice {
   @@index([tenantId, syncSeq], map: "invoices_tenant_sync_seq_idx")
   @@index([arcaAccountId], map: "invoices_arca_account_idx")
   @@index([tenantId, status], map: "invoices_tenant_status_idx")
+  @@index([entryId], map: "invoices_entry_idx")
   @@map("invoices")
 }

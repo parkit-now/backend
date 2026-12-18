@@ -1,6 +1,6 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { MpAccountStatus, PaymentMethodType } from '@prisma/client';
-import type { Prisma, User } from '@prisma/client';
+import type { Prisma, User, UserMembership } from '@prisma/client';
 import { isPhoneNumber } from 'class-validator';
 import { PaginatedAuditDto } from '../audit/dto/paginated-audit.dto';
 import { AuditActions, AuditService } from '../audit/audit.service';
@@ -22,6 +22,7 @@ import { PaymentMethodChangesQueryDto } from './dto/payment-method-changes-query
 import { PaymentMethodChangesResponseDto } from './dto/payment-method-changes-response.dto';
 import { TogglePaymentMethodDto } from './dto/toggle-payment-method.dto';
 import { UpdateEntityProfileDto } from './dto/update-entity-profile.dto';
+import { UpdateDesktopCameraDto } from './dto/update-desktop-camera.dto';
 import { toEntityProfileDto, toPaymentMethodDto } from './entities.mappers';
 import {
   readCapacity,
@@ -217,6 +218,42 @@ export class EntitiesService {
       entityId: tenantId,
       actorUserId: user.id,
       tenantId,
+    });
+    return this.getProfile(tenantId);
+  }
+
+  /**
+   * Config de cámara del desktop. A diferencia de `updateProfile`, lo puede
+   * usar el operador: si la cámara falla con el dueño ausente, el operador
+   * tiene que poder arreglarla sin esperar. El DTO solo admite la cámara, así
+   * que esto no abre el resto del perfil (ni la plantilla del ticket).
+   */
+  async updateDesktopCamera(
+    tenantId: string,
+    user: User,
+    membership: UserMembership | null | undefined,
+    dto: UpdateDesktopCameraDto,
+  ): Promise<EntityProfileDto> {
+    const tenant = await this.loadTenant(tenantId);
+    await this.prisma.tenant.update({
+      where: { id: tenantId },
+      data: {
+        settings: withDesktopCameraConfig(tenant.settings, {
+          ...dto.desktopCameraConfig,
+          tuning: dto.desktopCameraConfig.tuning ?? null,
+        }),
+      },
+    });
+    await this.audit.record({
+      action: AuditActions.ENTITY_PROFILE_UPDATED,
+      entityType: 'tenant',
+      entityId: tenantId,
+      actorUserId: user.id,
+      tenantId,
+      metadata: {
+        fields: ['desktopCameraConfig'],
+        actorRole: membership?.role ?? (user.role === 'admin' ? 'admin' : null),
+      },
     });
     return this.getProfile(tenantId);
   }

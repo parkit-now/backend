@@ -109,6 +109,14 @@ emisorIibb: string  | null;
   format: `date-time`,
 })
 emisorInicioActividad: Date  | null;
+@ApiProperty({
+  type: `string`,
+  format: `date-time`,
+})
+voidedAt: Date  | null;
+voidedByUserId: string  | null;
+voidReason: string  | null;
+creditNoteNumber: string  | null;
 issuedByUserId: string  | null;
 @ApiProperty({
   type: `string`,

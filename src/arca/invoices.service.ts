@@ -5,7 +5,14 @@ import {
   Injectable,
   Logger,
 } from '@nestjs/common';
-import { Prisma, type ArcaAccount, type Invoice } from '@prisma/client';
+import {
+  Prisma,
+  type ArcaAccount,
+  type Invoice,
+  type User,
+  type UserMembership,
+} from '@prisma/client';
+import { AuditActions } from '../audit/audit.service';
 import { PrismaService } from '../database/prisma.service';
 import { PermissionsService } from '../auth/permissions.service';
 import { lockArcaAccounts } from './arca-account-lock';
@@ -30,6 +37,7 @@ import { InvoiceSummaryDto } from './dto/invoice-summary.dto';
 import { InvoicePreviewDto } from './dto/invoice-preview.dto';
 import { lockEntryInvoice } from './entry-invoice-lock';
 import type { InvoiceReceiverDto } from './dto/invoice-receiver.dto';
+import type { VoidInvoiceDto } from './dto/void-invoice.dto';
 import type { TaxpayerDto } from './dto/taxpayer.dto';
 import type {
   InvoiceBatchItemDto,
@@ -107,7 +115,9 @@ export interface CreatedInvoice {
  *
  * ## Idempotencia (nunca dos comprobantes para el mismo cobro)
  *
- * 1. `invoices.entry_id` es UNIQUE: una estadía, una factura.
+ * 1. Una sola factura VIVA por estadía (`invoices_entry_live_uidx`, único
+ *    parcial `WHERE voided_at IS NULL`). Las anuladas quedan de historial: toda
+ *    búsqueda "la factura de la estadía" filtra `voidedAt: null`.
  * 2. Toma atómica: `UPDATE ... WHERE status IN (pending, error, not_required)
  *    → issuing`. Si web y desktop emiten a la vez, uno solo afecta la fila.
  * 3. La numeración va bajo `pg_advisory_xact_lock(cuit, ptoVta, tipo)`: el
@@ -320,7 +330,7 @@ export class InvoicesService {
     // La cuenta se valida ANTES de crear nada: sin ella, un POST dejaría una
     // factura `pending` huérfana en una playa que no factura.
     const previous = await this.prisma.invoice.findFirst({
-      where: { tenantId, entryId },
+      where: { tenantId, entryId, voidedAt: null },
     });
     const selectedAccountId =
       arcaAccountId ?? previous?.arcaAccountId ?? undefined;
@@ -347,7 +357,7 @@ export class InvoicesService {
       });
       if (entry?.manuallyInvoiced) throw this.externallyIssued(entryId);
       const existing = await tx.invoice.findFirst({
-        where: { tenantId, entryId },
+        where: { tenantId, entryId, voidedAt: null },
       });
       if (!existing || !['issued', 'issuing'].includes(existing.status)) {
         await this.assertInvoiceModeAllowsIssue(
@@ -396,7 +406,7 @@ export class InvoicesService {
   ): Promise<InvoicePreviewDto> {
     const tenantId = this.tenantContext.getTenantIdOrThrow();
     const previous = await this.prisma.invoice.findFirst({
-      where: { tenantId, entryId },
+      where: { tenantId, entryId, voidedAt: null },
     });
     const account = await this.linkedAccount(
       tenantId,
@@ -418,7 +428,7 @@ export class InvoicesService {
       });
       if (entry?.manuallyInvoiced) throw this.externallyIssued(entryId);
       const invoice = await tx.invoice.findFirst({
-        where: { tenantId, entryId },
+        where: { tenantId, entryId, voidedAt: null },
       });
       if (!invoice || !['issued', 'issuing'].includes(invoice.status)) {
         await this.assertInvoiceModeAllowsIssue(
@@ -452,6 +462,7 @@ export class InvoicesService {
       where: {
         tenantId,
         entryId,
+        voidedAt: null,
         status: { in: ['pending', 'error', 'not_required'] },
         cbteNro: null,
       },
@@ -465,7 +476,7 @@ export class InvoicesService {
     entryId: string,
   ): Promise<void> {
     const invoice = await tx.invoice.findFirst({
-      where: { tenantId, entryId },
+      where: { tenantId, entryId, voidedAt: null },
     });
     if (!invoice) return;
     if (invoice.status === 'issued') throw this.externallyIssued(entryId);
@@ -893,6 +904,111 @@ export class InvoicesService {
     return { reconciled, failed };
   }
 
+  /**
+   * `POST /tenants/:tenantId/invoices/:invoiceId/void`: el dueño anula una
+   * factura emitida porque ya hizo la nota de crédito en ARCA, fuera de
+   * Parkit (por ejemplo, se facturó un monto equivocado).
+   *
+   * NO toca ARCA: solo libera la estadía para registrar o emitir la factura
+   * que la reemplaza. La factura queda `voided` con su número (existe en
+   * ARCA), la nota de crédito y el motivo, y la anulación va a la auditoría.
+   */
+  async voidInvoice(
+    invoiceId: string,
+    dto: VoidInvoiceDto,
+    user: User,
+    membership?: UserMembership | null,
+  ): Promise<InvoiceDto> {
+    const tenantId = this.tenantContext.getTenantIdOrThrow();
+    const instance = `/tenants/:tenantId/invoices/${invoiceId}/void`;
+    if (!this.permissions.canManageEntity(user, membership)) {
+      throw new FormattedException(
+        'Forbidden',
+        HttpStatus.FORBIDDEN,
+        'Only the parking owner can void an invoice.',
+        instance,
+        ErrorCodes.FORBIDDEN,
+      );
+    }
+    const found = await this.prisma.invoice.findFirst({
+      where: { id: invoiceId, tenantId },
+      select: { entryId: true },
+    });
+    if (!found) {
+      throw new FormattedException(
+        'Not Found',
+        HttpStatus.NOT_FOUND,
+        'Invoice not found.',
+        instance,
+        ErrorCodes.NOT_FOUND,
+      );
+    }
+    return this.prisma.$transaction(async (tx) => {
+      // El mismo lock que la emisión: no se anula a mitad de un reintento.
+      await lockEntryInvoice(tx, tenantId, found.entryId);
+      const current = await tx.invoice.findFirstOrThrow({
+        where: { id: invoiceId, tenantId },
+      });
+      if (current.version !== dto.expectedVersion) {
+        throw new FormattedException(
+          'Conflict',
+          HttpStatus.CONFLICT,
+          'Invoice changed since it was loaded.',
+          instance,
+          ErrorCodes.CONFLICT,
+        );
+      }
+      if (current.status !== 'issued') {
+        throw new FormattedException(
+          'Conflict',
+          HttpStatus.CONFLICT,
+          'Only an issued invoice can be voided.',
+          instance,
+          ErrorCodes.INVOICE_NOT_VOIDABLE,
+        );
+      }
+      const voided = await tx.invoice.update({
+        where: { id: current.id },
+        data: {
+          status: 'voided',
+          voidedAt: new Date(),
+          voidedByUserId: user.id,
+          voidReason: dto.reason,
+          creditNoteNumber: dto.creditNoteNumber,
+        },
+      });
+      await tx.auditLog.create({
+        data: {
+          action: AuditActions.INVOICE_VOIDED,
+          entityType: 'invoice',
+          entityId: current.id,
+          actorUserId: user.id,
+          tenantId,
+          severity: 'warn',
+          metadata: {
+            entryId: current.entryId,
+            reason: dto.reason,
+            creditNoteNumber: dto.creditNoteNumber,
+            actorRole: membership?.role ?? 'admin',
+            invoice: {
+              cbteTipo: current.cbteTipo,
+              ptoVta: current.ptoVta,
+              cbteNro: current.cbteNro,
+              cae: current.cae,
+              impTotal: Number(current.impTotal),
+              emisorCuit: current.emisorCuit,
+              receptorDocTipo: current.receptorDocTipo,
+              receptorDocNro: current.receptorDocNro,
+              receptorNombre: current.receptorNombre,
+              issuedAt: current.issuedAt?.toISOString() ?? null,
+            },
+          },
+        },
+      });
+      return toInvoiceDto(voided);
+    });
+  }
+
   /** `true` si la estadía tiene una factura emitida o en curso en ARCA. */
   async hasIssuedInvoice(
     tx: Prisma.TransactionClient,
@@ -903,6 +1019,8 @@ export class InvoicesService {
       where: {
         tenantId,
         entryId,
+        // Una anulada conserva su número, pero ya no traba la estadía.
+        voidedAt: null,
         OR: [
           { status: { in: ['issued', 'issuing'] } },
           { cbteNro: { not: null } },
@@ -1695,6 +1813,10 @@ function toInvoiceDto(invoice: Invoice): InvoiceDto {
     impIva: invoice.impIva === null ? null : Number(invoice.impIva),
     cbteFch: isoDate(invoice.cbteFch),
     issuedAt: invoice.issuedAt,
+    voidedAt: invoice.voidedAt,
+    voidedByUserId: invoice.voidedByUserId,
+    voidReason: invoice.voidReason,
+    creditNoteNumber: invoice.creditNoteNumber,
     version: invoice.version,
     syncSeq: invoice.syncSeq,
     updatedAt: invoice.updatedAt,

@@ -409,6 +409,9 @@ export const ErrorCodes = {
   INVOICE_RECEIVER_NOT_A: 'INVOICE_RECEIVER_NOT_A',
   // El comprobante (PDF) solo existe para una factura emitida (con CAE).
   INVOICE_NOT_ISSUED: 'INVOICE_NOT_ISSUED',
+  // Solo se anula una factura emitida: ni una pendiente o en curso (que no
+  // existe en ARCA o puede estar existiendo) ni una ya anulada.
+  INVOICE_NOT_VOIDABLE: 'INVOICE_NOT_VOIDABLE',
 
   // Validacion del body / query
   VALIDATION_FAILED: 'VALIDATION_FAILED',

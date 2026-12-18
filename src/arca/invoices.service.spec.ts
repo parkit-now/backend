@@ -33,9 +33,12 @@ function matches(row: Row, where: Row = {}): boolean {
       const cond = raw as Cond;
       if (cond.in) return cond.in.includes(value);
       if (cond.lt) return value instanceof Date && value < cond.lt;
-      if ('not' in cond) return value !== cond.not;
+      if ('not' in cond)
+        return cond.not === null ? value != null : value !== cond.not;
     }
-    return value === raw;
+    // Como Prisma: `null` también matchea una columna que la fila no trae
+    // (p. ej. `voidedAt` en las filas que arman los tests).
+    return raw === null ? value == null : value === raw;
   });
 }
 
@@ -1811,6 +1814,133 @@ describe('InvoicesService', () => {
       });
 
       expect(recent.status).toBe('issuing');
+    });
+  });
+
+  describe('anular una factura emitida (nota de crédito fuera de Parkit)', () => {
+    const owner = { id: 'owner-user', role: 'user' } as never;
+    const ownerMembership = { role: 'owner' } as never;
+    const operatorMembership = { role: 'operator' } as never;
+
+    function issued(state: { invoices: Row[]; entries: Row[] }): Row {
+      return pendingInvoice(state, {
+        status: 'issued',
+        cbteTipo: 6,
+        ptoVta: 3,
+        cbteNro: 123,
+        cae: '76123456789012',
+        impTotal: 143000,
+        receptorDocTipo: 99,
+        receptorDocNro: '0',
+        receptorNombre: null,
+        emisorCuit: '20447275865',
+        issuedAt: new Date('2026-12-10T12:00:00.000Z'),
+        version: 4,
+      });
+    }
+
+    const body = {
+      reason: 'Se facturó 143.000 en vez de 14.000.',
+      creditNoteNumber: '0003-00000045',
+      expectedVersion: 4,
+    };
+
+    it('el dueño la anula: queda voided con la NC, el motivo y la auditoría', async () => {
+      const { service, state, prisma } = setup();
+      const row = issued(state);
+
+      const result = await service.voidInvoice(
+        row.id,
+        body,
+        owner,
+        ownerMembership,
+      );
+
+      expect(result.status).toBe('voided');
+      expect(result.creditNoteNumber).toBe('0003-00000045');
+      expect(result.voidReason).toBe(body.reason);
+      expect(result.voidedByUserId).toBe('owner-user');
+      expect(result.voidedAt).toBeInstanceOf(Date);
+      // Conserva el número: existe en ARCA.
+      expect(result.cbteNro).toBe(123);
+      expect(prisma.auditLog.create).toHaveBeenCalledTimes(1);
+      const audit = prisma.auditLog.create.mock.calls[0][0].data as Row;
+      expect(audit.action).toBe('invoice.voided');
+      expect(audit.entityType).toBe('invoice');
+      expect(audit.entityId).toBe(row.id);
+      expect(audit.severity).toBe('warn');
+      expect(audit.metadata.entryId).toBe(ENTRY);
+      expect(audit.metadata.creditNoteNumber).toBe('0003-00000045');
+      expect(audit.metadata.actorRole).toBe('owner');
+      expect(audit.metadata.invoice.ptoVta).toBe(3);
+      expect(audit.metadata.invoice.cbteNro).toBe(123);
+      expect(audit.metadata.invoice.impTotal).toBe(143000);
+    });
+
+    it('un operador no puede anular', async () => {
+      const { service, state } = setup();
+      const row = issued(state);
+
+      const error = await rejection(
+        service.voidInvoice(row.id, body, owner, operatorMembership),
+      );
+
+      expect(codeOf(error)).toBe('FORBIDDEN');
+      expect(row.status).toBe('issued');
+    });
+
+    it('solo una factura emitida, y con la versión que vio el dueño', async () => {
+      const { service, state } = setup();
+      const pending = pendingInvoice(state, { version: 1 });
+      expect(
+        codeOf(
+          await rejection(
+            service.voidInvoice(
+              pending.id,
+              { ...body, expectedVersion: 1 },
+              owner,
+              ownerMembership,
+            ),
+          ),
+        ),
+      ).toBe('INVOICE_NOT_VOIDABLE');
+
+      state.invoices.length = 0;
+      const row = issued(state);
+      expect(
+        codeOf(
+          await rejection(
+            service.voidInvoice(
+              row.id,
+              { ...body, expectedVersion: 3 },
+              owner,
+              ownerMembership,
+            ),
+          ),
+        ),
+      ).toBe('CONFLICT');
+      expect(row.status).toBe('issued');
+    });
+
+    it('libera la estadía: ya no cuenta como facturada y se puede emitir otra', async () => {
+      const { service, state, prisma } = setup();
+      const row = issued(state);
+      const tx = prisma as never;
+      expect(await service.hasIssuedInvoice(tx, TENANT, ENTRY)).toBe(true);
+
+      await service.voidInvoice(row.id, body, owner, ownerMembership);
+
+      expect(await service.hasIssuedInvoice(tx, TENANT, ENTRY)).toBe(false);
+      // Registrar la factura externa nueva no choca con la anulada.
+      await service.markExternallyIssued(tx, TENANT, ENTRY);
+      expect(row.status).toBe('voided');
+
+      // Emitir desde Parkit crea una factura nueva y deja la anulada igual.
+      const result = await service.issueForEntry(ENTRY, 'owner-user');
+      expect(result.status).toBe('issued');
+      expect(state.invoices).toHaveLength(2);
+      expect(state.invoices[0].status).toBe('voided');
+      expect(state.invoices[1].id).toBe(result.id);
     });
   });
 });
