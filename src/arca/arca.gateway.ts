@@ -130,6 +130,10 @@ export interface ArcaGateway {
   getServerStatus(creds: ArcaCredentials): Promise<unknown>;
   getIvaReceptorTypes(creds: ArcaCredentials): Promise<unknown>;
   getSalesPoints(creds: ArcaCredentials): Promise<unknown>;
+  /**
+   * Constancia de inscripción cruda (`personaReturn`), con `errorConstancia`
+   * si ARCA no la emite. `null` sólo si ARCA dice que el CUIT no existe.
+   */
   getTaxpayerDetails(creds: ArcaCredentials, cuit: string): Promise<unknown>;
   /** Último número autorizado (0 si no hay ninguno). */
   getLastVoucher(

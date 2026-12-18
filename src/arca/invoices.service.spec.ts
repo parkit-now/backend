@@ -1263,6 +1263,48 @@ describe('InvoicesService', () => {
       expect(gateway.createCalls[0].Iva).toBeUndefined();
     });
 
+    it('producción, persona sin constancia por el domicilio → consumidor final con su CUIT y nombre', async () => {
+      const { service, state, gateway } = setup('monotributo', 'produccion');
+      pendingInvoice(state);
+      gateway.taxpayer = {
+        errorConstancia: {
+          idPersona: Number(RECEIVER),
+          apellido: 'GOMEZ',
+          nombre: 'LUIS',
+          error: ['El domicilio fiscal declarado registra estado erróneo'],
+        },
+      };
+
+      const summary = await service.issueForEntry(ENTRY, undefined, RECEIVER);
+
+      expect(summary.status).toBe('issued');
+      expect(summary.cbteTipo).toBe(11);
+      expect(summary.receptorNombre).toBe('GOMEZ LUIS');
+      expect(gateway.createCalls[0]).toMatchObject({
+        CbteTipo: 11,
+        DocTipo: 80,
+        DocNro: Number(RECEIVER),
+        CondicionIVAReceptorId: 5,
+      });
+    });
+
+    it('producción, clave inactiva → INVOICE_RECEIVER_NOT_FOUND y no se manda nada', async () => {
+      const { service, state, gateway } = setup('monotributo', 'produccion');
+      pendingInvoice(state);
+      gateway.taxpayer = {
+        errorConstancia: {
+          idPersona: Number(RECEIVER),
+          apellido: 'X',
+          error: ['La clave se encuentra inactiva'],
+        },
+      };
+
+      await service.issueForEntry(ENTRY, undefined, RECEIVER).catch(() => null);
+
+      expect(state.invoices[0].errorCode).toBe('INVOICE_RECEIVER_NOT_FOUND');
+      expect(gateway.createCalls).toHaveLength(0);
+    });
+
     it('producción sin datos en el padrón → error INVOICE_RECEIVER_NOT_FOUND y no se manda nada', async () => {
       const { service, state, gateway } = setup(
         'responsable_inscripto',
@@ -1466,6 +1508,27 @@ describe('InvoicesService', () => {
       expect(await service.lookupTaxpayer(RECEIVER)).toMatchObject({
         identified: true,
         letter: 'C',
+      });
+    });
+
+    it('producción, persona sin constancia tolerada → identificada como consumidor final', async () => {
+      const { service, gateway } = setup('monotributo', 'produccion');
+      gateway.taxpayer = {
+        errorConstancia: {
+          idPersona: Number(RECEIVER),
+          apellido: 'GOMEZ',
+          nombre: 'LUIS',
+          error: [
+            'La CUIT registra pendiente la constitución del domicilio fiscal electrónico de acuerdo a lo normado en la RG 4280/18 AFIP.',
+          ],
+        },
+      };
+
+      expect(await service.lookupTaxpayer(RECEIVER)).toMatchObject({
+        identified: true,
+        letter: 'C',
+        razonSocial: 'GOMEZ LUIS',
+        condicionIvaReceptorId: 5,
       });
     });
 

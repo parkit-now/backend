@@ -6,8 +6,9 @@ import {
   ArcaSdkGateway,
   classifyWsaaError,
   errorMessage,
+  fetchPersonaRaw,
 } from './arca-sdk.gateway';
-import type { ArcaCredentials } from './arca.gateway';
+import { ArcaUnavailableError, type ArcaCredentials } from './arca.gateway';
 
 const CREDS: ArcaCredentials = {
   cuit: '20447275865',
@@ -158,5 +159,68 @@ describe('errorMessage', () => {
 
   it('un objeto cualquiera se describe entero', () => {
     expect(errorMessage({ code: 42 })).toBe('{ code: 42 }');
+  });
+});
+
+describe('fetchPersonaRaw', () => {
+  /** El error con que rechaza la promesa (falla el test si resuelve). */
+  async function failure(promise: Promise<unknown>): Promise<unknown> {
+    try {
+      await promise;
+    } catch (error) {
+      return error;
+    }
+    throw new Error('se esperaba que fallara');
+  }
+
+  function service(call: (args: { idPersona: number }) => Promise<unknown>) {
+    return {
+      repository: {
+        getClient: () => Promise.resolve({ getPersona_v2Async: call }),
+      },
+    };
+  }
+
+  it('devuelve personaReturn crudo, con errorConstancia incluido', async () => {
+    const persona = {
+      errorConstancia: {
+        idPersona: 1,
+        error: ['La clave se encuentra inactiva'],
+      },
+    };
+    const call = jest.fn().mockResolvedValue([{ personaReturn: persona }]);
+
+    expect(await fetchPersonaRaw(service(call), '20000000028')).toBe(persona);
+    expect(call).toHaveBeenCalledWith({ idPersona: 20000000028 });
+  });
+
+  it('el fault "No existe persona con ese Id" → null', async () => {
+    const call = jest
+      .fn()
+      .mockRejectedValue(
+        new Error(
+          'soap:Server: No existe persona con ese Id: {"SRValidationException":null}',
+        ),
+      );
+
+    expect(await fetchPersonaRaw(service(call), '30999999995')).toBeNull();
+  });
+
+  it('cualquier otra falla se propaga: nunca se confunde con "no existe"', async () => {
+    const call = jest.fn().mockRejectedValue(new Error('socket hang up'));
+
+    expect(await failure(fetchPersonaRaw(service(call), '1'))).toMatchObject({
+      message: 'socket hang up',
+    });
+  });
+
+  it('respuesta vacía o SDK sin el cliente → ARCA no disponible', async () => {
+    const call = jest.fn().mockResolvedValue([{}]);
+    expect(await failure(fetchPersonaRaw(service(call), '1'))).toBeInstanceOf(
+      ArcaUnavailableError,
+    );
+    expect(await failure(fetchPersonaRaw({}, '1'))).toBeInstanceOf(
+      ArcaUnavailableError,
+    );
   });
 });
