@@ -1286,6 +1286,32 @@ describe('InvoicesService', () => {
         DocNro: Number(RECEIVER),
         CondicionIVAReceptorId: 5,
       });
+      // Emitida: el CUIT queda como sugerencia para la próxima.
+      expect(state.receivers[0]).toMatchObject({
+        cuit: RECEIVER,
+        razonSocial: 'GOMEZ LUIS',
+        condicionIvaReceptorId: 5,
+      });
+      expect(state.receivers[0].lastUsedAt).toBeInstanceOf(Date);
+    });
+
+    it('producción, persona sin constancia pero ARCA rechaza el comprobante → no queda como usado', async () => {
+      const { service, state, gateway } = setup('monotributo', 'produccion');
+      pendingInvoice(state);
+      gateway.taxpayer = {
+        errorConstancia: {
+          idPersona: Number(RECEIVER),
+          apellido: 'GOMEZ',
+          nombre: 'LUIS',
+          error: ['El domicilio fiscal declarado registra estado erróneo'],
+        },
+      };
+      gateway.willRespond('reject');
+
+      await service.issueForEntry(ENTRY, undefined, RECEIVER).catch(() => null);
+
+      expect(state.invoices[0].status).toBe('error');
+      expect(state.receivers[0]?.lastUsedAt ?? null).toBeNull();
     });
 
     it('producción, clave inactiva → INVOICE_RECEIVER_NOT_FOUND y no se manda nada', async () => {
@@ -1303,6 +1329,7 @@ describe('InvoicesService', () => {
 
       expect(state.invoices[0].errorCode).toBe('INVOICE_RECEIVER_NOT_FOUND');
       expect(gateway.createCalls).toHaveLength(0);
+      expect(state.receivers[0]?.lastUsedAt ?? null).toBeNull();
     });
 
     it('producción sin datos en el padrón → error INVOICE_RECEIVER_NOT_FOUND y no se manda nada', async () => {
