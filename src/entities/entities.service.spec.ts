@@ -184,6 +184,55 @@ describe('EntitiesService', () => {
     });
   });
 
+  describe('updateDesktopCamera', () => {
+    const operator: User = { ...owner, id: 'u-op', email: 'op@once.test' };
+    const operatorMembership = {
+      id: 'm-op',
+      userId: 'u-op',
+      tenantId: 't-1',
+      role: 'operator',
+      createdAt: new Date('2026-05-01T00:00:00.000Z'),
+    } as unknown as Parameters<EntitiesService['updateDesktopCamera']>[2];
+    const camera = {
+      mode: 'ip' as const,
+      deviceIndex: 0,
+      host: '192.168.1.26',
+      port: 554,
+      username: 'admin',
+      streamPath: '/h264_stream',
+      cameraId: 'entrada',
+      location: 'entrada' as const,
+    };
+
+    it('lets an operator save the camera config, keeping the rest of settings', async () => {
+      mockPrisma.tenant.findUnique.mockResolvedValue(
+        tenant({ settings: { capacity: { total: 12 } } }),
+      );
+      mockPrisma.tenant.update.mockResolvedValue(tenant());
+      mockPrisma.paymentMethod.findMany.mockResolvedValue([]);
+
+      await service.updateDesktopCamera('t-1', operator, operatorMembership, {
+        desktopCameraConfig: camera,
+      });
+
+      const updateArg = mockPrisma.tenant.update.mock.calls[0][0] as {
+        data: Record<string, unknown>;
+      };
+      expect(Object.keys(updateArg.data)).toEqual(['settings']);
+      expect(updateArg.data.settings).toEqual({
+        capacity: { total: 12 },
+        desktopCameraConfig: { ...camera, tuning: null },
+      });
+      const auditArg = mockAudit.record.mock.calls[0][0] as {
+        actorUserId: string;
+        metadata: { fields: string[]; actorRole: string };
+      };
+      expect(auditArg.actorUserId).toBe('u-op');
+      expect(auditArg.metadata.fields).toEqual(['desktopCameraConfig']);
+      expect(auditArg.metadata.actorRole).toBe('operator');
+    });
+  });
+
   describe('updateProfile', () => {
     it('updates editable fields and audits', async () => {
       mockPrisma.tenant.findUnique.mockResolvedValue(tenant());

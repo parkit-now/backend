@@ -325,7 +325,7 @@ export class UpdateEntityProfileDto {
   @ApiPropertyOptional({
     type: UpdateDesktopCameraConfigDto,
     description:
-      'Desktop camera configuration owned by this entity, excluding the password.',
+      'Desktop camera configuration owned by this entity, excluding the password. Operators save it through `PATCH /tenants/:tenantId/desktop-camera`.',
   })
   @IsOptional()
   @ValidateNested()

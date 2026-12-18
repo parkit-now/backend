@@ -28,11 +28,14 @@ import {
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import { MembershipRole } from '@prisma/client';
-import type { User } from '@prisma/client';
+import type { User, UserMembership } from '@prisma/client';
 import { AuditEventDto } from '../audit/dto/audit-event.dto';
 import { PaginatedAuditDto } from '../audit/dto/paginated-audit.dto';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
-import { EntityRole } from '../auth/decorators/entity-role.decorator';
+import {
+  CurrentMembership,
+  EntityRole,
+} from '../auth/decorators/entity-role.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { TenantMembershipGuard } from '../auth/guards/tenant-membership.guard';
 import { TenantInterceptor } from '../database/tenant.interceptor';
@@ -51,6 +54,7 @@ import {
   TicketTemplateFieldDto,
 } from './dto/entity-profile.dto';
 import { CreatePaymentMethodDto } from './dto/create-payment-method.dto';
+import { UpdateDesktopCameraDto } from './dto/update-desktop-camera.dto';
 import { PaymentMethodChangesQueryDto } from './dto/payment-method-changes-query.dto';
 import { PaymentMethodChangesResponseDto } from './dto/payment-method-changes-response.dto';
 import { TogglePaymentMethodDto } from './dto/toggle-payment-method.dto';
@@ -137,6 +141,35 @@ export class EntitiesController {
     @Body() dto: UpdateEntityProfileDto,
   ): Promise<EntityProfileDto> {
     return this.entities.updateProfile(tenantId, user, dto);
+  }
+
+  @Patch('desktop-camera')
+  @ApiOperation({
+    operationId: 'entitiesUpdateDesktopCamera',
+    summary: 'Update the desktop camera config',
+    description: [
+      'Saves the desktop camera configuration (`desktopCameraConfig`, without the password) of the entity. Nothing else of the profile can be changed here: the ticket template stays owner-only through `PATCH /tenants/:tenantId`.',
+      '',
+      'Unlike `PATCH /tenants/:tenantId`, any member can call it, operators included: if the camera fails while the owner is away, the operator has to be able to fix it. The change is written to the audit trail.',
+    ].join('\n'),
+  })
+  @ApiOkResponse({ type: EntityProfileDto })
+  @ApiBadRequestResponse({
+    description:
+      'Invalid payload, or a field other than `desktopCameraConfig`.',
+    type: ValidationProblemDetailsDto,
+  })
+  @ApiNotFoundResponse({
+    description: 'No entity matches the given id (ENTITY_NOT_FOUND).',
+    type: ProblemDetailsDto,
+  })
+  updateDesktopCamera(
+    @Param('tenantId') tenantId: string,
+    @CurrentUser() user: User,
+    @CurrentMembership() membership: UserMembership | null | undefined,
+    @Body() dto: UpdateDesktopCameraDto,
+  ): Promise<EntityProfileDto> {
+    return this.entities.updateDesktopCamera(tenantId, user, membership, dto);
   }
 
   // ── Payment methods ─────────────────────────────────────────────────────────
